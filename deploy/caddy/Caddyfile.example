@@ -26,7 +26,7 @@ dafeiyu.example.com {
         header @dynamicNoStore Cache-Control "no-store"
         header @versionedLoginAssets Cache-Control "public, max-age=604800, immutable"
         header /_login Referrer-Policy "same-origin"
-        respond /api/sandbox/* "Sandbox is available over the private SSH connection." 403
+        # /api/sandbox/* 由应用层 web_auth.py 的 scrypt 会话 Cookie + 同源写保护 + 频控保护
         respond @crossOriginWrite "Cross-origin write blocked." 403
         request_body {
             max_size 12MB

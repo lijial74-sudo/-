@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from typing import Iterable
@@ -10,7 +11,7 @@ import aiohttp
 
 from .api_resilience import (
     ApiCircuitBreaker,
-    is_retriable_quota_status,
+    gemini_error,
     ordered_gemini_credentials,
     parse_retry_after,
 )
@@ -47,14 +48,19 @@ class DecisionResponse:
 
 @dataclass(slots=True)
 class PreflightDecision:
-    """前置决策结果：联网时效判定 + 记忆语义重排。"""
+    """前置决策结果：联网时效判定 + 记忆语义重排 + 任务复杂度分级。"""
 
     used: bool
     need_web_search: bool = False
     search_prob: float = 0.0
     reranked_memory_ids: tuple[int, ...] = ()
+    task_complexity: str = ""  # "" | "casual" | "standard" | "deep"
+    complexity_confidence: float = 0.0
+    thinking_effort: str = ""  # "" | "low" | "medium" | "high"
+    effort_confidence: float = 0.0
     latency_ms: float = 0.0
     error: str = ""
+    rejected_memory_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +68,11 @@ class PreflightDecision:
             "need_web_search": self.need_web_search,
             "search_prob": round(self.search_prob, 3),
             "reranked_count": len(self.reranked_memory_ids),
+            "rejected_count": len(self.rejected_memory_ids),
+            "task_complexity": self.task_complexity,
+            "complexity_confidence": round(self.complexity_confidence, 3),
+            "thinking_effort": self.thinking_effort,
+            "effort_confidence": round(self.effort_confidence, 3),
             "latency_ms": round(self.latency_ms, 1),
             "error": self.error,
         }
@@ -109,11 +120,13 @@ class PostflightDecision:
 
 
 def _clamp01(value: object) -> float:
+    if isinstance(value, bool):
+        return 0.0
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return max(0.0, min(1.0, num))
+    return max(0.0, min(1.0, num)) if math.isfinite(num) else 0.0
 
 
 def _get_noul(answers: dict, key: str) -> float:
@@ -204,7 +217,7 @@ class GeminiDecisionClient:
 
         try:
             timeout = aiohttp.ClientTimeout(total=max(1.5, float(timeout_sec)))
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.endpoint) as session:
                 for c_idx, creds in enumerate(creds_list):
                     api_key = creds.api_key
                     headers = {
@@ -220,6 +233,14 @@ class GeminiDecisionClient:
                                     continue
                                 if resp.status == 200:
                                     data = await resp.json()
+                                    answers = data.get("answers") if isinstance(data, dict) else None
+                                    if not isinstance(answers, dict) or not any(
+                                        isinstance(answers.get(k), dict) for k in questions
+                                    ):
+                                        data = None
+                                        last_err = "决策响应缺少对应的答案"
+                                        should_trip_breaker = True
+                                        break
                                     used_provider = creds.provider
                                     failed_over = c_idx > 0
                                     channel_ok = True
@@ -228,20 +249,17 @@ class GeminiDecisionClient:
                                 ra = parse_retry_after(resp.headers)
                                 if ra is not None:
                                     retry_after = max(retry_after or 0.0, ra)
-                                last_err = f"HTTP {resp.status}: {body[:120].replace(api_key, '***')}"
-                                if is_retriable_quota_status(resp.status):
-                                    should_trip_breaker = True
+                                last_err, cooldown = gemini_error(resp.status, body)
+                                should_trip_breaker |= cooldown
                                 break
                         except Exception as err:
-                            msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
-                            last_err = msg.replace(api_key, "***")[:120]
+                            last_err = type(err).__name__
                             should_trip_breaker = True
                             break
                     if channel_ok:
                         break
         except Exception as err:
-            msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
-            last_err = msg[:120]
+            last_err = type(err).__name__
             should_trip_breaker = True
 
         if data is None:
@@ -257,7 +275,8 @@ class GeminiDecisionClient:
         if credentials is None:
             self.breaker.record_success(used_provider, failed_over=failed_over)
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        in_tokens = int(usage.get("total_input_tokens") or 0)
+        token_count = usage.get("total_input_tokens", usage.get("totalInputTokens", 0))
+        in_tokens = token_count if type(token_count) is int and token_count >= 0 else 0
         self.last_error = ""
         return DecisionResponse(
             answers=raw_answers,
@@ -328,6 +347,28 @@ class GeminiDecisionClient:
                     "才能准确回答，而不仅是闲聊或已知记忆？"
                 ),
             }
+        dyn_mode = str(getattr(self.config, "dynamic_routing_mode", "fixed") or "fixed").strip().lower()
+        dyn_effort = True if dyn_mode == "auto" else bool(getattr(self.config, "dynamic_effort_enabled", False))
+        if dyn_mode in ("dual", "auto"):
+            questions["task_complexity"] = {
+                "type": "choice",
+                "instructions": "判断当前用户消息所属的模型路由等级。不要把作为背景的旧对话当成本轮请求。",
+                "criteria": {
+                    "casual": "日常闲聊、打招呼、情绪吐槽、斗图或简短互动",
+                    "standard": "普通生活咨询、简单科普、看图聊天或单步查资料",
+                    "deep": "代码编写、复杂排错、架构设计、多步推理、长文创作或专业方案对比",
+                },
+            }
+        if dyn_effort:
+            questions["thinking_effort"] = {
+                "type": "choice",
+                "instructions": "在已选定模型的基础上，评估当前消息所需的思考强度（默认 medium，仅极简互动调低，确需多步严密推理时调高）。",
+                "criteria": {
+                    "low": "极简寒暄、表情互动、简短确认或一眼即答的短句，无需展开推理",
+                    "medium": "常规对话、普通问答、情感交流、单步查资料或一般任务（默认中度基准）",
+                    "high": "多约束分析、复杂代码/排错、系统设计、严谨推导或信息密集的高难任务",
+                },
+            }
         if self.config.decision_memory_rerank and cands:
             for m in cands:
                 snippet = (m.content or "").strip().replace("\n", " ")[:80]
@@ -342,7 +383,10 @@ class GeminiDecisionClient:
         if not questions:
             return PreflightDecision(used=False)
 
-        mem_lines = "\n".join(f"- [#{m.id}] {m.content}" for m in cands) or "（无候选记忆）"
+        mem_lines = "\n".join(
+            f"- [#{m.id}] {m.content[:240]}" + (f"（场景：{m.trigger_tags[:100]}）" if m.trigger_tags else "")
+            for m in cands
+        ) or "（无候选记忆）"
         input_text = (
             f"{spacetime_note}\n\n"
             "## 最近对话\n"
@@ -361,19 +405,47 @@ class GeminiDecisionClient:
         )
 
         scored_mems: list[tuple[float, int]] = []
+        rejected: list[int] = []
         if self.config.decision_memory_rerank:
             for m in cands:
-                prob = _get_noul(res.answers, f"mem_{m.id}")
+                answer = res.answers.get(f"mem_{m.id}")
+                prob = answer.get("noul") if isinstance(answer, dict) else None
+                # 缺项、非数值和越界概率没有否决权，仍按本地排序补充。
+                if type(prob) not in (float, int) or not 0 <= prob <= 1:
+                    continue
                 if prob >= 0.45:
                     scored_mems.append((prob, m.id))
+                else:
+                    rejected.append(m.id)
             scored_mems.sort(key=lambda pair: (-pair[0], -pair[1]))
         reranked_ids = tuple(mid for _, mid in scored_mems[: max(1, int(top_k))])
+
+        task_complexity = ""
+        complexity_confidence = 0.0
+        if "task_complexity" in questions:
+            raw_c, raw_conf, _probs = _get_choice(res.answers, "task_complexity")
+            if raw_c in ("casual", "standard", "deep"):
+                task_complexity = raw_c
+                complexity_confidence = raw_conf
+
+        thinking_effort = ""
+        effort_confidence = 0.0
+        if "thinking_effort" in questions:
+            raw_e, raw_econf, _eprobs = _get_choice(res.answers, "thinking_effort")
+            if raw_e in ("low", "medium", "high"):
+                thinking_effort = raw_e
+                effort_confidence = raw_econf
 
         return PreflightDecision(
             used=True,
             need_web_search=need_search,
             search_prob=search_prob,
             reranked_memory_ids=reranked_ids,
+            rejected_memory_ids=tuple(rejected),
+            task_complexity=task_complexity,
+            complexity_confidence=complexity_confidence,
+            thinking_effort=thinking_effort,
+            effort_confidence=effort_confidence,
             latency_ms=res.latency_ms,
         )
 

@@ -1,0 +1,25 @@
+{
+  "plugin_id": "spotify",
+  "display_name": "Spotify",
+  "version": "1.0.0",
+  "region": "global",
+  "category": "media",
+  "auth_mode": "oauth2",
+  "files": [
+    {
+      "path": "plugin.json",
+      "sha256": "b5a54bd4f6bf29654abeee2b769afe9cdd82445201ff5749c4b0327b34cb41df",
+      "size": 409
+    },
+    {
+      "path": "plugin.py",
+      "sha256": "e5eee3ffb57baa82ffa3dacb308c717cfa7b188300c0be0860c36a93760c88eb",
+      "size": 13641
+    }
+  ],
+  "entry": "plugin.py",
+  "class_name": "SpotifyIntegration",
+  "min_core_version": "0.22.0",
+  "author": "dafeiyu-lite",
+  "description": "连接 Spotify，感知当前播放、查询最近与常听歌曲，主人可遥控播放、收藏或加入歌单。"
+}

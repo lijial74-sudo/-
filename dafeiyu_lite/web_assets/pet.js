@@ -1,11 +1,11 @@
 /**
- * 大肥鱼海屿手账活体桌宠引擎（v3 双层微景玻璃鱼缸 + 透明 WebM 双缓冲动画版）
+ * 大肥鱼海屿手账活体桌宠引擎（v4 潮汐小岛 + 透明 WebM 双缓冲动画版）
  * 深度参考开源项目 PC2005-cloud/dsh-pet、UNICUS1221/dsh-desktop-pet、lilulj/dsh-dafeiyu-pet（均为 MIT 协议）
  * 严格遵循 Caddy CSP：零外链、零内存对象 URL、零内联事件属性
  *
  * 核心特性：
- * - 前后双层海屿微景玻璃鱼缸：活体泡在清澈海水中，支持 5 阶段翻越爬出鱼缸、4 阶段抛物线跳回入水溅水花、以及直接拖拽捞起
- * - A/B 双 <video> 缓冲零闪烁无缝切换 33 段透明 VP9 动作动画（Safari/iOS WebKit 自动降级静态立绘防黑底，同样支持爬缸）
+ * - 海屿舞台支持抛物线跳跃和拖拽出游
+ * - A/B 双 <video> 缓冲零闪烁无缝切换 33 段透明 VP9 动作动画（Safari/iOS WebKit 自动降级静态立绘防黑底，同样支持跳跃）
  * - 连戳情绪升级链（元气挥手 -> 开心跃动/挠痒笑 -> 害羞惊讶 -> 番茄红气泡傲娇生气）
  * - 完整三段式睡眠状态机（入睡 -> 循环打呼噜+Zzz+梦话 -> 轻戳拒醒 -> 揉眼起床）
  * - 过阻尼弹簧拖拽悬空（drag_hang）+ 抛掷速度倾斜（flightTilt）+ 撞墙眩晕（impact_dizzy）+ Q 弹回弹
@@ -37,7 +37,7 @@
     return `/assets/pet/${clipKey}.webm${vQuery}`;
   }
 
-  // 预留自定义专属爬缸 / 入水视频切片挂槽（放入 dafeiyu_lite/web_assets/pet/ 并填入同名 key 即可无缝接管）
+  // 预留自定义专属离岛 / 归岛视频切片挂槽（放入 dafeiyu_lite/web_assets/pet/ 并填入同名 key 即可无缝接管）
   const OPTIONAL_CUSTOM_CLIPS = {
     climb_out: null,
     jump_in: null,
@@ -98,15 +98,15 @@
   ];
 
   const ROAM_LINES = [
-    '扒着鱼缸沿爬出来溜达一圈，活动下鲸鱼尾巴~',
+    '踩着浪花出来溜达一圈，活动下鲸鱼尾巴~',
     '巡逻一下海屿手账，顺便看看配额还够不够！',
-    '俄勒冈州那边机房凉凉的，本鱼爬出缸外散散步~',
+    '机房那边凉凉的，本鱼去海边散散步~',
     '群里刚才好像安静下来了，本鱼先逛两步！',
-    '换个姿势看风景，一会儿扑通跳回鱼缸守着！',
+    '换个姿势看风景，一会儿跳回小岛守着！',
   ];
 
   const POKE_TIER1 = [
-    { clip: 'click_wave', fx: 'sparkle', text: '嗨呀主人！我在玻璃鱼缸里认真值班呢~' },
+    { clip: 'click_wave', fx: 'sparkle', text: '嗨呀主人！我在小岛上认真值班呢~' },
     { clip: 'click_jump', fx: 'heart', text: '嘿嘿，水花溅起来啦，被主人点名好开心！' },
     { clip: 'click_tickle', fx: 'heart', text: '哈哈哈别戳玻璃啦，好痒好痒~' },
   ];
@@ -122,7 +122,7 @@
     { clip: 'click_tsundere', fx: 'alert', text: '不理你啦！除非给我看新表情包才原谅你！' },
   ];
 
-  const SLEEP_START_LINES = ['好困呀……先泡在玻璃鱼缸里眯一会儿~', '水波晃晃的好助眠，本鱼先打个小盹哦…'];
+  const SLEEP_START_LINES = ['好困呀……先在小岛上眯一会儿~', '水波晃晃的好助眠，本鱼先打个小盹哦…'];
   const SLEEP_REFUSE_LINES = ['唔……我在睡觉，再让我眯五分钟嘛……', '呼……呼……（装作没听见主人在戳）', 'zzZ……Token 放枕头边就好……'];
   const SLEEP_DREAM_LINES = ['zzZ……好多亮晶晶的小鱼干和无限配额……', '呼呜……梦里群友都在夸我可爱……', '唔嗯……海浪声好舒服呀……'];
   const SLEEP_END_LINES = ['唔……睡饱啦！大肥鱼满血复活！', '揉揉眼睛醒来咯，随时准备陪主人干活！'];
@@ -216,8 +216,7 @@
     sleepDreamTimer: null,
     scrollRaf: null,
     busyReaction: false,
-    outsideTank: false,
-    climbingTank: false,
+    hopping: false,
     tapStreak: 0,
     lastTapAt: 0,
     lastInteractionAt: Date.now(),
@@ -384,10 +383,10 @@
   function getPlayBounds() {
     const halfW = isMobileViewport() ? 48 : 68;
     const bodyH = isMobileViewport() ? 105 : 138;
-    const minX = (window.innerWidth > 900 ? 242 : 14) + halfW;
+    const minX = 14 + halfW;
     const maxX = Math.max(minX + 40, window.innerWidth - halfW - 18);
     const minY = Math.max(bodyH + 24, 136);
-    const maxY = Math.max(minY + 40, window.innerHeight - 18);
+    const maxY = Math.max(minY + 40, window.innerHeight - (window.innerWidth <= 900 ? 94 : 18));
     return { minX, maxX, minY, maxY };
   }
 
@@ -407,37 +406,72 @@
   }
 
   function isHeroStoolVisible() {
-    if (petState.activeTab !== 'overview') return false;
+    if (petState.activeTab === 'cognition') return false;
     const heroAnchor = $('hero-stool-anchor');
     if (!heroAnchor) return false;
     const rect = heroAnchor.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return false;
     const topbarBottom = getTopbarBottom();
-    // 鱼缸头部露出缸沿之上，滚近顶栏时提前切换到左下角随行迷你鱼缸
+    // 角色头部超出舞台，滚近顶栏时提前切换到左下角随行小岛
     return rect.top >= topbarBottom + 8 && rect.bottom <= window.innerHeight + 24;
   }
 
+  function isCognitionStageVisible() {
+    if (petState.activeTab !== 'cognition') return false;
+    const cogAnchor = $('cognition-stool-anchor');
+    if (!cogAnchor) return false;
+    const rect = cogAnchor.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    const topbarBottom = getTopbarBottom();
+    return rect.bottom >= topbarBottom + 90 && rect.top <= window.innerHeight - 60;
+  }
+
   function getActiveStoolKey() {
+    if (isCognitionStageVisible()) return 'cognition';
     return isHeroStoolVisible() ? 'hero' : 'dock';
   }
 
-  function getTankGeometry(which) {
-    const anchor = $(which === 'hero' ? 'hero-stool-anchor' : 'dock-stool-anchor');
-    const backSvg = anchor?.querySelector('.tank-back-svg');
+  function getAnchorEl(which) {
+    if (which === 'cognition') return $('cognition-stool-anchor');
+    if (which === 'hero') return $('hero-stool-anchor');
+    return $('dock-stool-anchor');
+  }
+
+  function getIslandGeometry(which) {
+    const anchor = getAnchorEl(which);
+    if (which === 'cognition') {
+      const sr = anchor?.getBoundingClientRect();
+      if (sr && sr.width > 0 && sr.height > 0) {
+        const seatX = sr.left + sr.width * 0.5;
+        const seatY = sr.top + sr.height * 0.88;
+        return {
+          rect: sr,
+          width: sr.width,
+          height: sr.height,
+          seatX,
+          seatY,
+          exitPoint(preferredDir = 1) {
+            const b = getPlayBounds();
+            const dir = preferredDir >= 0 ? 1 : -1;
+            const offset = Math.max(sr.width * 0.52, 118);
+            const rawX = seatX + dir * offset;
+            const clampedX = Math.max(b.minX, Math.min(b.maxX, rawX));
+            return { x: clampedX, y: Math.max(b.minY, Math.min(b.maxY, seatY + 4)), dir };
+          },
+        };
+      }
+    }
+    const backSvg = anchor?.querySelector('.islet-art');
     const sr = backSvg?.getBoundingClientRect();
     if (sr && sr.width > 0 && sr.height > 0) {
       const seatX = sr.left + sr.width * 0.5;
-      const seatY = sr.top + sr.height * 0.831;
-      const rimY = sr.top + sr.height * 0.21;
-      const waterY = sr.top + sr.height * 0.479;
+      const seatY = sr.top + sr.height * 0.80;
       return {
         rect: sr,
         width: sr.width,
         height: sr.height,
         seatX,
         seatY,
-        rimY,
-        waterY,
         exitPoint(preferredDir = 1) {
           const b = getPlayBounds();
           const dir = preferredDir >= 0 ? 1 : -1;
@@ -457,13 +491,11 @@
     const width = which === 'hero' ? 194 : 132;
     const height = which === 'hero' ? 131 : 89;
     return {
-      rect: { left: fallbackX - width / 2, top: fallbackY - height * 0.831, width, height },
+      rect: { left: fallbackX - width / 2, top: fallbackY - height * 0.80, width, height },
       width,
       height,
       seatX: fallbackX,
       seatY: fallbackY,
-      rimY: fallbackY - height * 0.62,
-      waterY: fallbackY - height * 0.35,
       exitPoint(preferredDir = 1) {
         const b = getPlayBounds();
         const dir = preferredDir >= 0 ? 1 : -1;
@@ -477,62 +509,14 @@
   }
 
   function getStoolSeatPoint(which) {
-    const g = getTankGeometry(which);
+    const g = getIslandGeometry(which);
     return { x: g.seatX, y: g.seatY };
-  }
-
-  function setOutsideTank(flag) {
-    petState.outsideTank = Boolean(flag);
-    $('pet-actor')?.classList.toggle('outside-tank', petState.outsideTank);
-  }
-
-  function syncTankFrontOverlay() {
-    const overlay = $('tank-front-overlay');
-    if (!overlay) return;
-    const backdropOpen = Boolean($('backdrop')?.classList.contains('open'));
-    const hostKey = petState.climbingTank ? (petState.seatHost || getActiveStoolKey()) : getActiveStoolKey();
-    const shouldShow =
-      petState.useVideo &&
-      petState.videoReady &&
-      !backdropOpen &&
-      (petState.mode === 'seated' || petState.climbingTank);
-
-    if (!shouldShow) {
-      overlay.classList.remove('visible');
-      return;
-    }
-    const anchor = $(hostKey === 'hero' ? 'hero-stool-anchor' : 'dock-stool-anchor');
-    const backSvg = anchor?.querySelector('.tank-back-svg');
-    const sr = backSvg?.getBoundingClientRect();
-    if (!sr || sr.width <= 0 || sr.height <= 0) {
-      overlay.classList.remove('visible');
-      return;
-    }
-    overlay.style.left = `${Math.round(sr.left)}px`;
-    overlay.style.top = `${Math.round(sr.top)}px`;
-    overlay.style.width = `${Math.round(sr.width)}px`;
-    overlay.style.height = `${Math.round(sr.height)}px`;
-    overlay.classList.add('visible');
-  }
-
-  function triggerTankSplash(which) {
-    if (prefersReducedMotion()) return;
-    const el = $(which === 'hero' ? 'hero-stool-anchor' : 'dock-stool-anchor');
-    const overlay = $('tank-front-overlay');
-    [el, overlay].forEach((node) => {
-      if (!node) return;
-      node.classList.remove('tank-splash');
-      void node.offsetWidth;
-      node.classList.add('tank-splash');
-      setTimeout(() => node.classList.remove('tank-splash'), 540);
-    });
-    triggerStoolBounce(which);
   }
 
   function setActorSizeClass(sizeMode) {
     const actor = $('pet-actor');
     if (!actor) return;
-    actor.classList.remove('size-hero', 'size-dock', 'size-roam');
+    actor.classList.remove('size-hero', 'size-dock', 'size-roam', 'size-cognition');
     actor.classList.add(`size-${sizeMode}`);
   }
 
@@ -551,35 +535,37 @@
     if (toggleBtn && toggleDot && toggleLabel) {
       toggleBtn.className = `badge pet-toggle-btn ${petState.enabled ? 'ok' : ''}`;
       toggleDot.className = `dot ${petState.enabled ? 'ok' : 'off'}`;
-      toggleLabel.textContent = petState.enabled ? '肥鱼漫步' : '缸内休息';
+      toggleLabel.textContent = petState.enabled ? '肥鱼漫步' : '岛上休息';
       toggleBtn.setAttribute('aria-pressed', String(petState.enabled));
     }
 
     if (badge) {
       if (petState.sleepPhase) {
         badge.className = 'badge gemini';
-        badge.textContent = '鱼缸里打瞌睡中 zzZ';
+        badge.textContent = '岛上打瞌睡中 zzZ';
       } else if (!petState.enabled) {
         badge.className = 'badge';
-        badge.textContent = '鱼缸静养（已关自动漫步）';
+        badge.textContent = '岛上休息（已关自动漫步）';
       } else if (petState.mode === 'seated') {
         badge.className = 'badge ok';
-        badge.textContent = petState.videoReady ? '鱼缸活体值班中' : '乖乖泡在鱼缸里';
+        badge.textContent = petState.videoReady ? '海岛值班中' : '在小岛上值班';
       } else if (petState.mode === 'walking') {
         badge.className = 'badge gemini';
-        badge.textContent = petState.climbingTank ? '正在爬出/跳回鱼缸' : '爬出鱼缸溜达中';
+        badge.textContent = petState.hopping ? '正在踏浪' : '海边漫步中';
       } else if (petState.mode === 'dragging' || petState.mode === 'thrown') {
         badge.className = 'badge warn';
-        badge.textContent = '从鱼缸捞起互动中';
+        badge.textContent = '被主人拎起来啦';
       } else {
         badge.className = 'badge claude';
         badge.textContent = '正在陪伴操作表演中';
       }
     }
 
-    if (walkBtn) walkBtn.textContent = petState.mode === 'seated' ? '叫她逛逛' : '叫回鱼缸';
+    if (walkBtn) walkBtn.textContent = petState.mode === 'seated' ? '叫她逛逛' : '叫回小岛';
     if (sleepBtn) sleepBtn.textContent = petState.sleepPhase ? '叫醒肥鱼' : '哄她打盹';
-    if (menuRoam) menuRoam.textContent = petState.mode === 'seated' ? '爬出鱼缸溜达一圈' : '跳回玻璃鱼缸';
+    const cogSleepBtn = $('btn-cog-pet-sleep');
+    if (cogSleepBtn) cogSleepBtn.textContent = petState.sleepPhase ? '叫醒肥鱼' : '哄她打盹';
+    if (menuRoam) menuRoam.textContent = petState.mode === 'seated' ? '跳下小岛溜达一圈' : '跳回小岛';
     if (menuSleep) menuSleep.textContent = petState.sleepPhase ? '轻轻叫醒大肥鱼' : '哄大肥鱼打个盹';
     if (menuSound) menuSound.textContent = `点击萌音效：${petState.soundEnabled ? '开' : '关'}`;
     if (menuMood) {
@@ -603,17 +589,19 @@
     const activeKey = getActiveStoolKey();
     petState.seatHost = activeKey;
     const heroAnchor = $('hero-stool-anchor');
+    const cogAnchor = $('cognition-stool-anchor');
     const dockWrap = $('dock-stool');
     const dockAnchor = $('dock-stool-anchor');
     const actor = $('pet-actor');
     const backdropOpen = Boolean($('backdrop')?.classList.contains('open'));
     const seated = petState.mode === 'seated';
-    const hosting = seated || petState.climbingTank;
+    const hosting = seated || petState.hopping;
     const videoHosted = hosting && petState.useVideo && petState.videoReady;
     const activeSeatedKey = hosting ? activeKey : '';
 
     if (dockWrap) {
       const showDock = activeKey === 'dock' && !backdropOpen;
+      dockWrap.inert = !showDock;
       dockWrap.classList.toggle('active', showDock);
       dockWrap.setAttribute('aria-hidden', String(!showDock));
     }
@@ -624,6 +612,12 @@
       heroAnchor.classList.toggle('is-video-hosted', videoHosted && activeKey === 'hero');
       heroAnchor.classList.toggle('is-relocated', activeKey !== 'hero');
     }
+    if (cogAnchor) {
+      cogAnchor.classList.toggle('is-seated', seated && activeKey === 'cognition');
+      cogAnchor.classList.toggle('is-away', !hosting && activeKey === 'cognition');
+      cogAnchor.classList.toggle('is-video-hosted', videoHosted && activeKey === 'cognition');
+      cogAnchor.classList.toggle('is-relocated', activeKey !== 'cognition');
+    }
     if (dockAnchor) {
       dockAnchor.classList.toggle('is-seated', seated && activeKey === 'dock');
       dockAnchor.classList.toggle('is-away', !hosting && activeKey === 'dock');
@@ -633,7 +627,7 @@
 
     if (actor) {
       // 无论视频模式还是 Safari/降级静态坐姿，均保持 actor 容器可见以承载气泡与粒子特效；
-      // 静态坐姿通过 .static-seat 隐藏内部视频/立绘与命中区，避免与鱼缸静态立绘重影
+      // 静态坐姿通过 .static-seat 隐藏内部视频/立绘与命中区，避免与小岛静态立绘重影
       const hideForBackdrop = seated && backdropOpen;
       const showActor = (!seated) || !hideForBackdrop;
       actor.classList.toggle('visible', showActor);
@@ -644,23 +638,20 @@
       if (hideForBackdrop) hideBubble();
 
       if (seated) {
-        setOutsideTank(false);
         setActorSizeClass(activeSeatedKey || activeKey);
         const seatPt = getStoolSeatPoint(activeKey);
         petState.x = seatPt.x;
         petState.y = seatPt.y;
         renderActorTransform();
-      } else if (!petState.climbingTank) {
-        setOutsideTank(true);
+      } else if (!petState.hopping) {
         setActorSizeClass('roam');
       }
     }
-    syncTankFrontOverlay();
     syncDutyIndicators();
   }
 
   function triggerStoolBounce(which) {
-    const el = $(which === 'hero' ? 'hero-stool-anchor' : 'dock-stool-anchor');
+    const el = getAnchorEl(which);
     if (!el || prefersReducedMotion()) return;
     el.classList.remove('stool-bounce');
     void el.offsetWidth;
@@ -734,8 +725,11 @@
   }
 
   function triggerSquash(depth = SQ_DEFAULT_DEPTH, targetEl = null) {
+    const sitterId = petState.seatHost === 'cognition'
+      ? 'cognition-stool-sitter'
+      : (petState.seatHost === 'hero' ? 'hero-stool-sitter' : 'dock-stool-sitter');
     const el = targetEl || (petState.mode === 'seated' && !petState.videoReady
-      ? $(petState.seatHost === 'hero' ? 'hero-stool-sitter' : 'dock-stool-sitter')
+      ? $(sitterId)
       : $('pet-body'));
     if (!el || prefersReducedMotion()) return;
     petState.squashToken += 1;
@@ -769,7 +763,7 @@
     const actor = $('pet-actor');
     if (!bubble || !bubble.classList.contains('show')) return;
     const halfW = Math.max(96, Math.round((bubble.offsetWidth || 190) * 0.5) + 12);
-    const minLeft = (window.innerWidth > 900 ? 236 : 10) + halfW;
+    const minLeft = 10 + halfW;
     const maxRight = window.innerWidth - halfW - 10;
     let shiftX = 0;
     if (petState.x < minLeft) shiftX = Math.round(minLeft - petState.x);
@@ -1016,7 +1010,7 @@
   /* ==================== 行走、离座、归座与即兴表演 ==================== */
   function stopMotionLoops() {
     petState.walkToken += 1;
-    petState.climbingTank = false;
+    petState.hopping = false;
     const body = $('pet-body');
     if (body) {
       body.style.setProperty('--pet-sq-x', '1');
@@ -1044,11 +1038,10 @@
     const origin = getStoolSeatPoint(activeKey);
     petState.x = origin.x;
     petState.y = origin.y;
-    petState.climbingTank = false;
+    petState.hopping = false;
     petState.mode = 'walking';
-    setOutsideTank(true);
     syncStoolVisuals();
-    triggerTankSplash(activeKey);
+    triggerStoolBounce(activeKey);
     renderActorTransform();
   }
 
@@ -1111,195 +1104,56 @@
     petState.walkRaf = requestAnimationFrame(step);
   }
 
-  /**
-   * 5 阶段物理编排「爬出玻璃鱼缸」动画：
-   * 蓄力贴壁 -> 扒缸沿上爬 -> 骑跨越壁（z-index 跃出前玻璃）-> 抛物线落地溅水 -> 衔接漫步
-   */
-  function climbOutOfTank(activeKey, targetX, token, onDone) {
-    const geom = getTankGeometry(activeKey);
-    const exit = geom.exitPoint(targetX >= geom.seatX ? 1 : -1);
-    const dir = exit.dir;
-
+  // 离岛和归岛共用一条抛物线，落点按当前舞台计算。
+  function hopIsland(activeKey, token, destination, onDone) {
+    const home = getStoolSeatPoint(activeKey);
+    const returning = !destination;
+    const start = returning ? {x: petState.x, y: petState.y} : home;
+    const end = destination || home;
+    const dir = end.x >= start.x ? 1 : -1;
+    const height = Math.min(78, Math.max(18, Math.min(start.y, end.y) - 145));
+    const duration = returning ? 640 : 560;
+    const startTime = performance.now();
     petState.seatHost = activeKey;
-    petState.x = geom.seatX;
-    petState.y = geom.seatY;
-    petState.facing = dir > 0 ? -1 : 1;
-    petState.climbingTank = true;
     petState.mode = 'walking';
-    setOutsideTank(false);
-    setActorSizeClass(activeKey);
+    petState.hopping = !returning;
+    petState.facing = -dir;
+    setActorSizeClass(returning ? 'roam' : activeKey);
     syncStoolVisuals();
-    renderActorTransform();
-
-    const body = $('pet-body');
-    const climbMs = 1020;
-    const t0 = performance.now();
-    let stage = 0;
-    let midSplashed = false;
-
-    const tick = (now) => {
-      if (petState.walkToken !== token) return;
-      const p = Math.min(1, (now - t0) / climbMs);
-
-      if (p < 0.16) {
-        if (stage < 1) {
-          stage = 1;
-          triggerTankSplash(activeKey);
-          playCuteSound('splash');
-          spawnParticles('splash', 3);
-        }
-        const u = p / 0.16;
-        const sy = 1 - 0.12 * Math.sin(u * Math.PI);
-        if (body) {
-          body.style.setProperty('--pet-sq-y', sy.toFixed(4));
-          body.style.setProperty('--pet-sq-x', (1 / sy).toFixed(4));
-        }
-        petState.x = geom.seatX + dir * (geom.width * 0.1 * u);
-        petState.y = geom.seatY;
-      } else if (p < 0.54) {
-        if (stage < 2) {
-          stage = 2;
-          if (body) {
-            body.style.setProperty('--pet-sq-x', '1');
-            body.style.setProperty('--pet-sq-y', '1');
-          }
-          setSprite('side');
-          setPoseClass('pose-dangle');
-          player.play(OPTIONAL_CUSTOM_CLIPS.climb_out || 'drag_hang', { loop: true });
-        }
-        const u = (p - 0.16) / 0.38;
-        const easeU = 1 - Math.pow(1 - u, 2);
-        petState.x = geom.seatX + dir * geom.width * (0.1 + 0.24 * easeU);
-        petState.y = geom.seatY + (geom.rimY - geom.seatY) * easeU;
-        setTiltDeg(Math.sin(u * Math.PI * 3) * 9);
-        if (u >= 0.45 && !midSplashed) {
-          midSplashed = true;
-          triggerTankSplash(activeKey);
-          spawnParticles('splash', 3);
-        }
-      } else if (p < 0.72) {
-        if (stage < 3) {
-          stage = 3;
-          setOutsideTank(true);
-          setSprite('side');
-          setPoseClass('pose-hop');
-          syncTankFrontOverlay();
-        }
-        const u = (p - 0.54) / 0.18;
-        petState.x = geom.seatX + dir * geom.width * (0.34 + 0.14 * u);
-        petState.y = geom.rimY - Math.sin(u * Math.PI * 0.85) * 14;
-        setTiltDeg(dir * 12);
-      } else {
-        if (stage < 4) {
-          stage = 4;
-          player.play('click_jump', { loop: false, forceRestart: true });
-        }
-        const u = (p - 0.72) / 0.28;
-        const sx = geom.seatX + dir * geom.width * 0.48;
-        const sy = geom.rimY - 6;
-        petState.x = sx + (exit.x - sx) * u;
-        petState.y = sy + (exit.y - sy) * (u * u) - Math.sin(u * Math.PI) * 14;
-        setTiltDeg(dir * 10 * (1 - u));
-      }
-
+    setSprite('side');
+    setPoseClass('pose-hop');
+    const clip = returning ? OPTIONAL_CUSTOM_CLIPS.jump_in : OPTIONAL_CUSTOM_CLIPS.climb_out;
+    player.play(clip || 'click_jump', {loop: false, forceRestart: true});
+    if (!returning) {
+      triggerStoolBounce(activeKey);
+      spawnParticles('splash', 4);
+    }
+    const tick = now => {
+      if (token !== petState.walkToken) return;
+      const u = Math.max(0, Math.min(1, (now - startTime) / duration));
+      petState.x = start.x + (end.x - start.x) * u;
+      petState.y = start.y + (end.y - start.y) * u - 4 * height * u * (1 - u);
+      setTiltDeg(dir * 10 * Math.sin(u * Math.PI * 2));
       renderActorTransform();
-      if (p < 1) {
+      if (u < 1) {
         petState.walkRaf = requestAnimationFrame(tick);
-      } else {
-        petState.walkRaf = null;
-        petState.climbingTank = false;
-        setOutsideTank(true);
-        setTiltDeg(0);
-        setPoseClass('');
-        setActorSizeClass('roam');
-        syncStoolVisuals();
-        triggerSquash(0.18);
-        spawnParticles('splash', 5);
-        onDone?.();
+        return;
       }
-    };
-    petState.walkRaf = requestAnimationFrame(tick);
-  }
-
-  /**
-   * 4 阶段物理编排「跳回鱼缸入水」动画：
-   * 蹲身蓄力 -> 高弧线跃过缸沿 -> 越壁进入前玻璃后方 -> 扑通落水溅起浪花
-   */
-  function jumpIntoTank(activeKey, token, onLanded) {
-    const geom = getTankGeometry(activeKey);
-    const startX = petState.x;
-    const startY = petState.y;
-    const dir = geom.seatX >= startX ? 1 : -1;
-    const arcPeak = Math.min(startY, geom.rimY) - 24;
-    const ctrlY = 2 * arcPeak - 0.5 * (startY + geom.seatY);
-    const body = $('pet-body');
-
-    petState.seatHost = activeKey;
-    petState.facing = dir > 0 ? -1 : 1;
-    petState.climbingTank = false;
-    setOutsideTank(true);
-
-    const jumpMs = 740;
-    const t0 = performance.now();
-    let jumped = false;
-    let enteredWater = false;
-
-    const tick = (now) => {
-      if (petState.walkToken !== token) return;
-      const p = Math.min(1, (now - t0) / jumpMs);
-
-      if (p < 0.18) {
-        const u = p / 0.18;
-        const sy = 1 - 0.14 * Math.sin(u * Math.PI);
-        if (body) {
-          body.style.setProperty('--pet-sq-y', sy.toFixed(4));
-          body.style.setProperty('--pet-sq-x', (1 / sy).toFixed(4));
-        }
-      } else {
-        if (!jumped) {
-          jumped = true;
-          if (body) {
-            body.style.setProperty('--pet-sq-x', '1');
-            body.style.setProperty('--pet-sq-y', '1');
-          }
-          setSprite('side');
-          setPoseClass('pose-hop');
-          player.play(OPTIONAL_CUSTOM_CLIPS.jump_in || 'click_jump', { loop: false, forceRestart: true });
-        }
-        const u = (p - 0.18) / 0.82;
-        const hx = 1 - Math.pow(1 - u, 1.4);
-        petState.x = startX + (geom.seatX - startX) * hx;
-        petState.y = (1 - u) * (1 - u) * startY + 2 * (1 - u) * u * ctrlY + u * u * geom.seatY;
-        setTiltDeg(dir * 11 * Math.sin(u * Math.PI));
-
-        if (u >= 0.56 && !enteredWater) {
-          enteredWater = true;
-          petState.climbingTank = true;
-          setOutsideTank(false);
-          setActorSizeClass(activeKey);
-          syncStoolVisuals();
-        }
-      }
-
-      renderActorTransform();
-      if (p < 1) {
-        petState.walkRaf = requestAnimationFrame(tick);
-      } else {
-        petState.walkRaf = null;
-        petState.climbingTank = false;
+      petState.walkRaf = null;
+      petState.hopping = false;
+      setTiltDeg(0);
+      setPoseClass('');
+      if (returning) {
         petState.mode = 'seated';
         petState.facing = 1;
-        setOutsideTank(false);
-        setTiltDeg(0);
-        setPoseClass('');
         setSprite('front');
-        syncStoolVisuals();
-        triggerTankSplash(activeKey);
+        triggerStoolBounce(activeKey);
         playCuteSound('splash');
-        spawnParticles('splash', 8);
-        triggerSquash(0.16);
-        onLanded?.();
       }
+      syncStoolVisuals();
+      triggerSquash(0.16);
+      spawnParticles('splash', 5);
+      onDone?.();
     };
     petState.walkRaf = requestAnimationFrame(tick);
   }
@@ -1320,11 +1174,12 @@
         petState.x = origin.x;
         petState.y = origin.y;
         petState.mode = 'walking';
-        setOutsideTank(true);
         syncStoolVisuals();
         walkSegment(target.x, target.y, token, { clamp: false, onArrive, endPose, moveStyle });
       } else {
-        climbOutOfTank(activeKey, target.x, token, () => {
+        const island = getIslandGeometry(activeKey);
+        const exit = island.exitPoint(target.x >= island.seatX ? 1 : -1);
+        hopIsland(activeKey, token, exit, () => {
           walkSegment(target.x, target.y, token, { clamp: false, onArrive, endPose, moveStyle });
         });
       }
@@ -1332,7 +1187,6 @@
     }
 
     petState.mode = 'walking';
-    setOutsideTank(true);
     syncDutyIndicators();
     walkSegment(target.x, target.y, token, { clamp: false, onArrive, endPose, moveStyle });
   }
@@ -1342,7 +1196,7 @@
     petState.busyReaction = false;
     restTiltSmooth();
     const activeKey = getActiveStoolKey();
-    const geom = getTankGeometry(activeKey);
+    const geom = getIslandGeometry(activeKey);
 
     if (petState.mode === 'seated') {
       syncStoolVisuals();
@@ -1354,12 +1208,11 @@
     if (immediate || prefersReducedMotion()) {
       petState.mode = 'seated';
       petState.facing = 1;
-      setOutsideTank(false);
       setPoseClass('');
       setSprite('front');
       hideBubble();
       syncStoolVisuals();
-      triggerTankSplash(activeKey);
+      triggerStoolBounce(activeKey);
       if (!petState.sleepPhase) playIdleLoop();
       onArrived?.();
       return;
@@ -1367,10 +1220,9 @@
 
     const token = ++petState.walkToken;
     petState.mode = 'walking';
-    setOutsideTank(true);
     syncDutyIndicators();
     if (!silent) {
-      say('扑通跳回玻璃鱼缸里乖乖泡着啦~', 1800);
+      say('跳回小岛晒太阳啦~', 1800);
     }
 
     const entry = geom.exitPoint(petState.x >= geom.seatX ? 1 : -1);
@@ -1384,10 +1236,10 @@
         clamp: false,
         endPose: 'side',
         moveStyle: MOVE_STYLES[0],
-        onArrive: () => jumpIntoTank(activeKey, token, finishReturn),
+        onArrive: () => hopIsland(activeKey, token, null, finishReturn),
       });
     } else {
-      jumpIntoTank(activeKey, token, finishReturn);
+      hopIsland(activeKey, token, null, finishReturn);
     }
   }
 
@@ -1799,17 +1651,16 @@
           leaveStoolIfNeeded();
           petState.mode = 'dragging';
           petState.busyReaction = false;
-          setOutsideTank(true);
           if (wasSeated) {
             playCuteSound('splash');
             spawnParticles('splash', 6);
-            triggerTankSplash(activeKey);
+            triggerStoolBounce(activeKey);
           }
           $('pet-hit')?.classList.add('is-dragging');
           setSprite('front');
           setPoseClass('pose-dangle');
           player.play('drag_hang', { loop: true });
-          say(wasSeated ? '哇呀！被主人从鱼缸里一把捞起来啦~' : '哇呀！被主人拎起来悬空蹬腿啦~', 0);
+          say(wasSeated ? '哇呀！被主人从小岛上一把拎起来啦~' : '哇呀！被主人拎起来悬空蹬腿啦~', 0);
           syncDutyIndicators();
           startSpringLoop();
         }
@@ -1870,10 +1721,12 @@
     };
 
     const heroAnchor = $('hero-stool-anchor');
+    const cogAnchor = $('cognition-stool-anchor');
     const dockAnchor = $('dock-stool-anchor');
     const petHit = $('pet-hit');
 
     heroAnchor?.addEventListener('pointerdown', (e) => startDragSession(e, 'hero'));
+    cogAnchor?.addEventListener('pointerdown', (e) => startDragSession(e, 'cognition'));
     dockAnchor?.addEventListener('pointerdown', (e) => startDragSession(e, 'dock'));
     petHit?.addEventListener('pointerdown', (e) => startDragSession(e, null));
 
@@ -1882,10 +1735,11 @@
       openPetMenu(e.clientX, e.clientY);
     };
     heroAnchor?.addEventListener('contextmenu', onContextMenu);
+    cogAnchor?.addEventListener('contextmenu', onContextMenu);
     dockAnchor?.addEventListener('contextmenu', onContextMenu);
     petHit?.addEventListener('contextmenu', onContextMenu);
 
-    [heroAnchor, dockAnchor].forEach((anchor) => {
+    [heroAnchor, cogAnchor, dockAnchor].forEach((anchor) => {
       anchor?.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -1998,6 +1852,13 @@
     guardrail_saved: { clip: 'work_celebrate', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 6, text: '新护栏与双地时空配置立即生效啦！', stayMs: 3200, busy: false },
     sandbox_thinking: { clip: 'work_think', loop: true, pose: 'pose-work', fx: 'note', count: 4, text: '收到消息啦，正在认真冒泡想回复…', stayMs: 20000, busy: true },
     sandbox_replied: { clip: 'work_celebrate', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 7, text: '试聊回复送达！看看我回答得怎么样？', stayMs: 3600, busy: false },
+    cognition_saved: { clip: 'work_celebrate', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 7, text: '主人档案和性格调教都记进心里啦，天气也同步好咯~', stayMs: 3600, busy: false },
+    impression_refreshing: { clip: 'work_think', loop: true, pose: 'pose-work', fx: 'note', count: 4, text: '正在翻小手账整理对你的印象，马上写好…', stayMs: 20000, busy: true },
+    impression_refreshed: { clip: 'act_curtsy', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 8, text: '全新手账印象写好啦，快看看本鱼眼里可爱的你~', stayMs: 4200, busy: false },
+    life_feed_rice: { clip: 'act_token', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 8, text: '热腾腾的大白饭！啊呜啊呜太香啦，幸福到冒泡~', stayMs: 4200, busy: false },
+    life_feed_snack: { clip: 'act_dance', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 8, text: '脆脆的小零食和小鱼干！开心转圈圈~', stayMs: 4000, busy: false },
+    life_praise: { clip: 'click_jump', loop: false, pose: 'pose-celebrate', fx: 'heart', count: 9, text: '嘿嘿被主人摸头夸夸啦，小尾巴摇成螺旋桨~', stayMs: 4000, busy: false },
+    life_reroll: { clip: 'act_bubble', loop: false, pose: 'pose-celebrate', fx: 'sparkle', count: 6, text: '今天的新日程写好啦，待会聊给你听~', stayMs: 3600, busy: false },
     error: { clip: 'work_sigh', loop: false, pose: 'pose-startle', fx: 'alert', count: 4, text: '呜哇好像碰上点小插曲，快瞧瞧提示~', stayMs: 3600, busy: false },
   };
 
@@ -2077,7 +1938,7 @@
 
     if (!petState.enabled) {
       returnToStool({ immediate: false, silent: true });
-      if (!silent) say('好呀，本鱼乖乖泡在玻璃鱼缸里不乱跑啦~', 2600);
+      if (!silent) say('好呀，本鱼乖乖在小岛上不乱跑啦~', 2600);
     } else {
       syncStoolVisuals();
       if (!silent) {
@@ -2088,11 +1949,12 @@
   }
 
   function onTabChange(tabName) {
+    if (tabName !== petState.activeTab) hideBubble();
     petState.activeTab = tabName || 'overview';
     closePetMenu();
     if (petState.mode === 'seated') {
       syncStoolVisuals();
-      if (petState.activeTab === 'overview') {
+      if (petState.activeTab === 'overview' || petState.activeTab === 'cognition') {
         setTimeout(() => {
           if (petState.mode === 'seated') syncStoolVisuals();
         }, 240);
@@ -2176,7 +2038,6 @@
         petState.x = seatPt.x;
         petState.y = seatPt.y;
         renderActorTransform();
-        syncTankFrontOverlay();
       }
     });
     window.addEventListener('pointerdown', () => {
@@ -2201,12 +2062,12 @@
 
     setupPointerInteractions();
     syncStoolVisuals();
-    // 等待 .tab-panel.active 的 200ms 入场动画稳定后再次校准鱼缸前玻璃与锚点坐标
+    // 等待 .tab-panel.active 的 200ms 入场动画稳定后再次校准小岛锚点坐标
     setTimeout(() => {
       if (petState.mode === 'seated') syncStoolVisuals();
     }, 260);
 
-    // 启动首段透明呼吸待机动画，首帧就绪后立即无缝接管微景玻璃鱼缸舞台
+    // 启动首段透明呼吸待机动画，首帧就绪后立即无缝接管小岛舞台
     if (petState.useVideo) {
       player.play('idle_breathe', { loop: true });
       // 开场 2.4 秒后迎宾轻挥一次手或屈膝礼，让用户一进页面就能看到灵动动画！

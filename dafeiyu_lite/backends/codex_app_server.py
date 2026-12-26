@@ -10,7 +10,7 @@ from pathlib import Path
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaSnapshot
-from ..persona import parse_model_output_bubbles
+from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import LLMBackend, ReplyRequest, ReplyResult
 
 
@@ -248,6 +248,7 @@ class CodexAppServerBackend(LLMBackend):
                         raw_text=raw_text,
                         usage=usage,
                         reply_bubbles=reply_bubbles,
+                        integration_op=extract_integration_op(raw_text),
                     )
                 except Exception as err:
                     last_err = err

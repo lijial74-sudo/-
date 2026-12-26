@@ -30,3 +30,5 @@ data/persona_v2.md
 DISASTER_RECOVERY.md
 .DS_Store
 Thumbs.db
+!dafeiyu_lite/api_secrets.py
+!dafeiyu_lite/integrations/secrets.py

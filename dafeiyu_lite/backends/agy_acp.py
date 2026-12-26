@@ -15,7 +15,7 @@ from typing import Callable, Iterable
 from .. import __version__
 from ..config import AppConfig
 from ..guardrails import QuotaGuard, QuotaPool, QuotaSnapshot
-from ..persona import parse_model_output_bubbles
+from ..persona import extract_integration_op, parse_model_output_bubbles
 from .base import LLMBackend, ReplyRequest, ReplyResult
 
 
@@ -40,43 +40,79 @@ def is_excluded_model(model_id: str, display_name: str = "") -> bool:
     return "orchestrator" in low_id or "orchestrator" in low_name
 
 
-def _model_sort_key(item: tuple[str, str]) -> tuple[int, int, str]:
-    """按模型家族与思考档位（Low -> Medium -> High -> XHigh）稳定排序。"""
-    model_id, display_name = item
-    low_id = model_id.lower()
-    if low_id.startswith("gemini-4-neon"):
-        family_rank = 10
-    elif low_id.startswith("gemini-4-carbon"):
-        family_rank = 20
-    elif low_id.startswith("gemini-4-hydrogen"):
-        family_rank = 30
-    elif low_id.startswith("gemini-"):
-        family_rank = 40
-    elif low_id.startswith("claude-sonnet"):
-        family_rank = 50
-    elif low_id.startswith("claude-opus"):
-        family_rank = 60
-    elif low_id.startswith("claude-"):
-        family_rank = 70
-    else:
-        family_rank = 90
+def _extract_version_tuple(model_id: str) -> tuple[int, int] | None:
+    """从模型 ID 中提取主次版本号（如 gemini-4-neon -> (4, 0)、gemini-3-8-flash -> (3, 8)、claude-opus-5-5 -> (5, 5)）。"""
+    low = (model_id or "").lower()
+    m = re.match(r"^(?:gemini|claude|gpt)-(?:[a-z]+-)?(\d+)(?:[.-](\d+))?(?:-|$)", low)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
 
-    tier_rank = 99
-    for suffix, rank in _TIER_ORDER.items():
-        if low_id.endswith(f"-{suffix}") or f"({suffix})" in display_name.lower():
-            tier_rank = rank
-            break
-    return (family_rank, tier_rank, display_name.lower())
+
+def _family_capability_rank(model_id: str, server_index: int, total_families: int) -> int:
+    """按能力层级给模型家族打分（越小越强），未知新模型默认尊重 Antigravity 服务端下发顺序。"""
+    low = (model_id or "").lower()
+    norm = re.sub(r"^gemini-\d+(?:[.-]\d+)?-", "gemini-", low)
+    if any(k in norm for k in ("-neon", "claude-opus", "-ultra")):
+        return 10
+    if any(k in norm for k in ("-carbon", "-argon", "-pro")):
+        return 20
+    if any(k in norm for k in ("-helium", "claude-sonnet", "-flash", "-mini")):
+        return 30
+    if any(k in norm for k in ("-hydrogen", "-haiku", "-lite")):
+        return 45
+    # 未知全新模型：若服务端将其排在前半段视作旗舰/前沿（15），排在后半段视作高速轻量（30）
+    return 15 if server_index <= max(1, total_families // 2) else 30
 
 
 def filter_and_sort_models(raw_catalog: dict[str, str]) -> dict[str, str]:
-    """过滤 Orchestrator 模型并按家族与思考档位有序返回目录。"""
+    """过滤 Orchestrator 模型，并按池分组、代际新旧、能力梯队与版本代数（从高到低）及思考档位稳定排序。"""
     kept = [
         (mid, label or mid)
         for mid, label in raw_catalog.items()
         if mid and not is_excluded_model(mid, label)
     ]
-    kept.sort(key=_model_sort_key)
+    if not kept:
+        return {}
+
+    # 记录服务端下发的家族出现顺序（Antigravity 官方总是将最新旗舰排在顶部）
+    family_first_idx: dict[str, int] = {}
+    gemini_versions: list[tuple[int, int]] = []
+    for mid, _ in kept:
+        fam = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", mid.lower())
+        if fam not in family_first_idx:
+            family_first_idx[fam] = len(family_first_idx)
+        if pool_key_for_model(mid) == "gemini":
+            ver = _extract_version_tuple(mid)
+            if ver is not None:
+                gemini_versions.append(ver)
+
+    top_gemini_ver = max(gemini_versions) if gemini_versions else (4, 0)
+    total_fams = max(1, len(family_first_idx))
+
+    def _sort_key(item: tuple[str, str]) -> tuple[int, int, int, int, int, int, int, int, str]:
+        mid, label = item
+        low_id = mid.lower()
+        fam = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", low_id)
+        pool = pool_key_for_model(mid)
+        pool_rank = 0 if pool == "gemini" else 1
+        ver = _extract_version_tuple(mid)
+        # 区分已淘汰旧代（如已有 4.x/5.x 时的 3.x）与现役模型
+        old_gen_rank = 1 if (pool == "gemini" and ver is not None and ver[0] <= 3 and top_gemini_ver[0] >= 4) else 0
+        eff_ver = ver if ver is not None else (top_gemini_ver if pool == "gemini" else (0, 0))
+        srv_idx = family_first_idx.get(fam, 999)
+        cap_rank = _family_capability_rank(mid, srv_idx, total_fams)
+        # 能力大梯队：0=旗舰/前沿重型(<=20)，1=高速高能效(30)，2=已迭代旧版/轻量(>=45)
+        tier_band = 0 if cap_rank <= 20 else (1 if cap_rank <= 35 else 2)
+
+        tier_rank = 99
+        for suffix, rank in _TIER_ORDER.items():
+            if low_id.endswith(f"-{suffix}") or f"({suffix})" in label.lower():
+                tier_rank = rank
+                break
+        return (pool_rank, old_gen_rank, tier_band, -eff_ver[0], -eff_ver[1], cap_rank, srv_idx, tier_rank, label.lower())
+
+    kept.sort(key=_sort_key)
     return dict(kept)
 
 
@@ -253,6 +289,9 @@ class _SessionMeta:
     persona_hash: str = ""
     injected_memory_ids: set[int] = field(default_factory=set)
     injected_episode_ids: set[int] = field(default_factory=set)
+    last_life_hash: str = ""
+    last_stickers_sig: str = ""
+    last_spacetime_date: str = ""
 
 
 class AgyAcpBackend(LLMBackend):
@@ -282,7 +321,28 @@ class AgyAcpBackend(LLMBackend):
         async with self._io_lock:
             await self._ensure_started()
             if not self.model_catalog:
-                await self._open_session()
+                await self._refresh_catalog_unlocked()
+
+    async def refresh_catalog(self) -> dict[str, str]:
+        """无推理零消耗拉取最新账号可用模型目录（用于感知新模型上架与旧模型下架，不影响现存热窗）。"""
+        async with self._io_lock:
+            await self._ensure_started()
+            return await self._refresh_catalog_unlocked()
+
+    async def _refresh_catalog_unlocked(self) -> dict[str, str]:
+        res, _ = await self._rpc_call(
+            "session/new",
+            {"cwd": str(self.config.agy_sandbox_dir), "mcpServers": []},
+            timeout=12.0,
+        )
+        models = (res.get("models") or {}).get("availableModels") or ()
+        raw_catalog = {
+            item["modelId"]: item.get("name") or item["modelId"]
+            for item in models if item.get("modelId")
+        }
+        if raw_catalog:
+            self.model_catalog = filter_and_sort_models(raw_catalog)
+        return dict(self.model_catalog)
 
     async def _ensure_started(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -511,8 +571,13 @@ class AgyAcpBackend(LLMBackend):
         if not sid or meta is None or meta.session_id != sid:
             return False
         chosen_model = (target_model or self.model_id).strip()
-        if self._session_models.get(scope_key) != chosen_model or meta.model_id != chosen_model:
-            return False
+        cur_model = self._session_models.get(scope_key) or ""
+        if cur_model != chosen_model or meta.model_id != chosen_model:
+            # 同模型家族仅调节思考强度档位（如 Low ⇄ Medium ⇄ High）时允许复用热窗，通过 session/set_model 原地热切
+            from ..dynamic_router import same_model_family
+
+            if not (same_model_family(cur_model, chosen_model) and same_model_family(meta.model_id, chosen_model)):
+                return False
         if not persona_hash or meta.persona_hash != persona_hash:
             return False
         if meta.turns_in_window <= 0:
@@ -551,6 +616,9 @@ class AgyAcpBackend(LLMBackend):
         memory_ids: Iterable[int] = (),
         episode_ids: Iterable[int] = (),
         has_images: bool = False,
+        life_hash: str = "",
+        stickers_sig: str = "",
+        spacetime_date: str = "",
     ) -> None:
         meta = self._session_meta.get(scope_key)
         if meta is None:
@@ -559,6 +627,12 @@ class AgyAcpBackend(LLMBackend):
             meta.persona_hash = persona_hash
         meta.injected_memory_ids.update(int(mid) for mid in memory_ids)
         meta.injected_episode_ids.update(int(eid) for eid in episode_ids)
+        if life_hash:
+            meta.last_life_hash = life_hash
+        if stickers_sig:
+            meta.last_stickers_sig = stickers_sig
+        if spacetime_date:
+            meta.last_spacetime_date = spacetime_date
         if has_images:
             meta.last_image_at = time.time()
 
@@ -567,6 +641,16 @@ class AgyAcpBackend(LLMBackend):
         if meta is None:
             return set(), set()
         return set(meta.injected_memory_ids), set(meta.injected_episode_ids)
+
+    def get_session_delta_state(self, scope_key: str) -> dict[str, str]:
+        meta = self._session_meta.get(scope_key)
+        if meta is None:
+            return {}
+        return {
+            "life_hash": meta.last_life_hash,
+            "stickers_sig": meta.last_stickers_sig,
+            "spacetime_date": meta.last_spacetime_date,
+        }
 
     async def _get_or_create_session(
         self,
@@ -595,7 +679,7 @@ class AgyAcpBackend(LLMBackend):
         if can_reuse:
             sid = self._sessions[scope_key]
             if self._session_models.get(scope_key) != chosen_model:
-                if is_excluded_model(chosen_model):
+                if is_excluded_model(chosen_model, self.model_catalog.get(chosen_model, "")):
                     raise ValueError(f"模型 {chosen_model} 为 Orchestrator 调度模型，已禁用")
                 if self.model_catalog and chosen_model not in self.model_catalog:
                     raise ValueError(f"当前 Antigravity ACP 账号未提供模型 {chosen_model}")
@@ -744,6 +828,7 @@ class AgyAcpBackend(LLMBackend):
                         usage=usage,
                         web_search_queries=tuple(dict.fromkeys(search_queries))[:6],
                         reply_bubbles=reply_bubbles,
+                        integration_op=extract_integration_op(raw_text),
                     )
                 except TimeoutError as err:
                     self._sessions.pop(req.scope_key, None)

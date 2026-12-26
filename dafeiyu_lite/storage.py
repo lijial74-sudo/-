@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import heapq
 import json
 import re
 import sqlite3
@@ -13,7 +14,10 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .embedding_client import content_sha1, cosine_dot, pack_vector, unpack_vector
+from .memory_cues import clean_tags, has_new_detail, meaningful_terms, memory_document, safe_detail, scene_terms, strong_match
+from .memory_graph import expand_graph_ppr, extract_entity_nodes, extract_query_entities
 from .qq_media import MAX_IMAGES
+from .special_days import SpecialDayRecord, extract_special_days_from_text
 
 
 @dataclass(slots=True)
@@ -31,6 +35,7 @@ class TurnRecord:
     created_at: float
     id: int = 0
     media_files: tuple[str, ...] = ()
+    exclude_recall: bool = False
 
 
 def _parse_media_files(raw: str | None) -> tuple[str, ...]:
@@ -54,9 +59,45 @@ def _parse_media_files(raw: str | None) -> tuple[str, ...]:
     return tuple(clean)
 
 
+TIER_MYTHOS = 1
+TIER_OPUS = 2
+TIER_SONNET = 3
+
+TIER_NAMES: dict[int, str] = {
+    TIER_MYTHOS: "mythos",
+    TIER_OPUS: "opus",
+    TIER_SONNET: "sonnet",
+}
+MAX_MYTHOS_PER_SCOPE = 12
+
+
+def normalize_tier(raw: object, *, default: int = TIER_OPUS) -> int:
+    """将层级名称或数字归一化为 1(Mythos) / 2(Opus) / 3(Sonnet)。"""
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int):
+        return raw if raw in (TIER_MYTHOS, TIER_OPUS, TIER_SONNET) else default
+    s = str(raw).strip().lower()
+    if s in ("1", "mythos", "core", "pinned", "t1"):
+        return TIER_MYTHOS
+    if s in ("2", "opus", "long", "normal", "t2"):
+        return TIER_OPUS
+    if s in ("3", "sonnet", "detail", "daily", "t3"):
+        return TIER_SONNET
+    return default
+
+
+def default_importance_for_tier(tier: int) -> int:
+    if tier == TIER_MYTHOS:
+        return 9
+    if tier == TIER_SONNET:
+        return 2
+    return 5
+
+
 @dataclass(slots=True)
 class MemoryRecord:
-    """持久化记忆条目。"""
+    """持久化记忆条目（三级金字塔：Mythos / Opus / Sonnet）。"""
 
     id: int
     scope_key: str
@@ -69,6 +110,17 @@ class MemoryRecord:
     updated_at: float
     pinned: bool = False
     trigger_tags: str = ""
+    tier: int = TIER_OPUS
+    importance: int = 5
+    subject: str = ""
+    recall_count: int = 0
+    last_recalled_at: float = 0.0
+    pending_mythos: bool = False
+    tier_locked: bool = False
+
+    @property
+    def tier_name(self) -> str:
+        return TIER_NAMES.get(self.tier, "opus")
 
 
 @dataclass(slots=True)
@@ -190,6 +242,17 @@ def _extract_query_terms(query_text: str) -> list[str]:
     return list(dict.fromkeys(terms))
 
 
+def detail_query(text: str) -> str:
+    """先剔除代词与常用寒暄，避免一句「今天怎么样」召回所有含「今天」的记录。"""
+    tokens = _extract_query_terms(text)
+    scenes = _extract_query_terms(scene_terms(text))
+    useful = meaningful_terms(tokens + scenes)
+    terms = [t for t in tokens if t in useful]
+    # FTS5 每次最多查询 24 个词。先讲一天的经历再提问时，也要留位置给句尾和场景词。
+    ordered = [*scenes[:10], *terms[-10:], *terms, *scenes]
+    return " ".join(dict.fromkeys(t for t in ordered if t in useful))
+
+
 class LiteStore:
     """负责单库隔离存储与 30 秒同群同人图文聚合。"""
 
@@ -199,6 +262,8 @@ class LiteStore:
         self.media_window_sec = media_window_sec
         self._pending_media: dict[tuple[str, str], PendingMediaEntry] = {}
         self._init_schema()
+        self.backfill_turn_details()
+        self.backfill_memory_graph()
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10.0)
@@ -233,10 +298,17 @@ class LiteStore:
                     content TEXT NOT NULL,
                     image_note TEXT NOT NULL DEFAULT '',
                     media_files TEXT NOT NULL DEFAULT '',
+                    exclude_recall INTEGER NOT NULL DEFAULT 0,
                     sticker TEXT NOT NULL DEFAULT '',
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_turns_scope_id ON turns(scope_key, id DESC);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS turn_details_fts USING fts5(tokens, tokenize='unicode61');
+                CREATE TRIGGER IF NOT EXISTS delete_turn_detail AFTER DELETE ON turns WHEN OLD.role='user'
+                BEGIN
+                    DELETE FROM turn_details_fts WHERE rowid=OLD.id;
+                END;
 
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,6 +377,16 @@ class LiteStore:
                     updated_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS memory_graph_edges (
+                    memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+                    scope_key TEXT NOT NULL,
+                    entity TEXT NOT NULL,
+                    weight REAL NOT NULL DEFAULT 0.65,
+                    PRIMARY KEY (memory_id, entity)
+                );
+                CREATE INDEX IF NOT EXISTS idx_memory_graph_scope_entity
+                    ON memory_graph_edges(scope_key, entity);
+
                 CREATE TABLE IF NOT EXISTS turn_episodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scope_key TEXT NOT NULL,
@@ -357,6 +439,24 @@ class LiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_consolidation_logs_scope
                     ON consolidation_logs(scope_key, id DESC);
+
+                CREATE TABLE IF NOT EXISTS special_days (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL,
+                    calendar TEXT NOT NULL DEFAULT 'solar',
+                    month INTEGER NOT NULL,
+                    day INTEGER NOT NULL,
+                    year INTEGER,
+                    greeting_hint TEXT NOT NULL DEFAULT '',
+                    note TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_special_days_unique
+                    ON special_days(scope_key, calendar, month, day, name);
                 """
             )
             cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)").fetchall()}
@@ -364,13 +464,35 @@ class LiteStore:
                 db.execute("ALTER TABLE memories ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
             if "trigger_tags" not in cols:
                 db.execute("ALTER TABLE memories ADD COLUMN trigger_tags TEXT NOT NULL DEFAULT ''")
+            if "tier" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN tier INTEGER NOT NULL DEFAULT 2")
+            if "importance" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN importance INTEGER NOT NULL DEFAULT 5")
+            if "subject" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN subject TEXT NOT NULL DEFAULT ''")
+            if "recall_count" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN recall_count INTEGER NOT NULL DEFAULT 0")
+            if "last_recalled_at" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN last_recalled_at REAL NOT NULL DEFAULT 0")
+            if "pending_mythos" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN pending_mythos INTEGER NOT NULL DEFAULT 0")
+            if "tier_locked" not in cols:
+                db.execute("ALTER TABLE memories ADD COLUMN tier_locked INTEGER NOT NULL DEFAULT 0")
+            db.execute("UPDATE memories SET tier = 1, importance = MAX(importance, 9) WHERE pinned = 1 AND tier != 1")
+            db.execute("UPDATE memories SET pinned = 1 WHERE tier = 1 AND pinned = 0")
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_memories_scope_pinned "
                 "ON memories(scope_key, status, pinned DESC, updated_at DESC, id DESC)"
             )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memories_scope_tier "
+                "ON memories(scope_key, status, tier ASC, importance DESC, updated_at DESC, id DESC)"
+            )
             turn_cols = {row["name"] for row in db.execute("PRAGMA table_info(turns)").fetchall()}
             if "media_files" not in turn_cols:
                 db.execute("ALTER TABLE turns ADD COLUMN media_files TEXT NOT NULL DEFAULT ''")
+            if "exclude_recall" not in turn_cols:
+                db.execute("ALTER TABLE turns ADD COLUMN exclude_recall INTEGER NOT NULL DEFAULT 0")
 
     # ---------- 绑定与简单键值状态 ----------
 
@@ -394,6 +516,70 @@ class LiteStore:
 
     # ---------- 短期上下文轮次 ----------
 
+    @staticmethod
+    def index_turn_detail(db: sqlite3.Connection, turn_id: int, scope_key: str, role: str,
+                          content: str, image_note: str, sender_id: str) -> None:
+        # 只有本人私聊的文字可进入本地细节索引；原文仍只有 turns 一份。
+        if (role != "user" or not scope_key.startswith("private:") or image_note
+                or not sender_id or sender_id == "webui_owner" or scope_key != f"private:{sender_id}"
+                or not 3 <= len(content) <= 500 or not safe_detail(content)):
+            return
+        tokens = _tokenize_zh(content)
+        if tokens:
+            db.execute("INSERT OR REPLACE INTO turn_details_fts(rowid,tokens) VALUES (?,?)", (turn_id, tokens))
+
+    def backfill_turn_details(self, batch: int = 500) -> int:
+        """旧库从最近的记录开始分批回填，重启后接着上次的游标走。"""
+        with closing(self._connect()) as db, db:
+            row = db.execute("SELECT value FROM kv_state WHERE key='detail_backfill_before'").fetchone()
+            if row and row[0] == "0":
+                return 0
+            before = int(row[0]) if row else 2**63 - 1
+            rows = db.execute(
+                "SELECT id,scope_key,role,content,image_note,sender_id FROM turns "
+                "WHERE id < ? AND role='user' AND scope_key LIKE 'private:%' AND length(content) <= 500 "
+                "AND media_files IN ('','[]') AND reply_to_msg_id='' AND exclude_recall=0 "
+                "ORDER BY id DESC LIMIT ?", (before, batch)
+            ).fetchall()
+            for r in rows:
+                self.index_turn_detail(db, *r)
+            cursor = rows[-1]["id"] if len(rows) == batch else 0
+            db.execute("INSERT OR REPLACE INTO kv_state VALUES('detail_backfill_before',?)", (str(cursor),))
+            return len(rows)
+
+    def search_turn_details(self, scope_key: str, query: str, *, before_id: int | None,
+                            limit: int = 2) -> list[EpisodeRecord]:
+        """向量缺失时找用户亲口说过的往事。负 ID 和情景向量的正 ID 分开。"""
+        if not before_id or not scope_key.startswith("private:") or limit <= 0:
+            return []
+        cues = detail_query(query).split()
+        terms = set(cues)
+        if not terms:
+            return []
+        match = " OR ".join(f'"{t}"' for t in cues[:32])
+        with closing(self._connect()) as db:
+            # 固定 FTS 在外层，避免 SQLite 先遍历整段会话，再对每个历史 ID 重跑全文查询。
+            rows = db.execute(
+                """SELECT t.id,t.content,t.created_at,f.tokens FROM turn_details_fts f
+                   CROSS JOIN turns t ON t.id=f.rowid WHERE turn_details_fts MATCH ? AND t.scope_key=?
+                   AND t.role='user' AND t.scope_key='private:' || t.sender_id AND t.reply_to_msg_id='' AND t.exclude_recall=0
+                   AND t.image_note='' AND t.media_files IN ('','[]') AND t.id < ? ORDER BY bm25(turn_details_fts),t.id DESC LIMIT 16""",
+                (match, scope_key, before_id),
+            ).fetchall()
+        hits = []
+        seen = set()
+        for r in rows:
+            body = r["content"].strip()
+            if (body in seen or not safe_detail(body) or body.endswith(("?", "？"))
+                    or not strong_match(query, terms, set(r["tokens"].split()))):
+                continue
+            seen.add(body)
+            hits.append(EpisodeRecord(-r["id"], scope_key, r["id"], r["id"], r["created_at"],
+                                      r["created_at"], 1, "主人当时说：" + body, 0.0))
+            if len(hits) == limit:
+                break
+        return hits
+
     def append_turn(
         self,
         scope_key: str,
@@ -406,6 +592,7 @@ class LiteStore:
         reply_to_msg_id: str = "",
         image_note: str = "",
         media_files: Sequence[str] = (),
+        exclude_recall: bool = False,
         sticker: str = "",
         created_at: float | None = None,
     ) -> None:
@@ -416,13 +603,15 @@ class LiteStore:
             if (name := str(raw or "").strip()) and "/" not in name and "\\" not in name and Path(name).name == name
         ]
         media_json = json.dumps(clean_media, ensure_ascii=False) if clean_media else ""
+        # 不改动用户可见的历史记录，单独标明禁止进入长期召回的消息。
+        exclude_recall = bool(exclude_recall or (content and not safe_detail(content)))
         with closing(self._connect()) as db, db:
-            db.execute(
+            inserted = db.execute(
                 """
                 INSERT INTO turns (
                     scope_key, role, sender_id, sender_label, msg_id,
-                    reply_to_msg_id, content, image_note, media_files, sticker, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reply_to_msg_id, content, image_note, media_files, sticker, created_at, exclude_recall
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     scope_key,
@@ -436,8 +625,11 @@ class LiteStore:
                     media_json,
                     sticker,
                     ts,
+                    int(exclude_recall),
                 ),
             )
+            if not exclude_recall and not clean_media and not reply_to_msg_id:
+                self.index_turn_detail(db, inserted.lastrowid, scope_key, role, content, image_note, sender_id)
             if msg_id:
                 db.execute(
                     """
@@ -445,7 +637,8 @@ class LiteStore:
                         scope_key, msg_id, sender_label, content, image_note, created_at
                     ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (scope_key, msg_id, sender_label or role, content, image_note, ts),
+                    (scope_key, msg_id, sender_label or role, "" if exclude_recall else content,
+                     "" if exclude_recall else image_note, ts),
                 )
 
     def recent_turns(self, scope_key: str, limit: int = 12) -> list[TurnRecord]:
@@ -453,7 +646,7 @@ class LiteStore:
             rows = db.execute(
                 """
                 SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
-                       content, image_note, media_files, sticker, created_at
+                       content, image_note, media_files, sticker, created_at, exclude_recall
                 FROM turns
                 WHERE scope_key = ?
                 ORDER BY id DESC
@@ -474,6 +667,7 @@ class LiteStore:
                 created_at=r["created_at"],
                 id=int(r["id"]),
                 media_files=_parse_media_files(r["media_files"]),
+                exclude_recall=bool(r["exclude_recall"]),
             )
             for r in reversed(rows)
         ]
@@ -483,6 +677,173 @@ class LiteStore:
         with closing(self._connect()) as db:
             row = db.execute("SELECT COUNT(*) AS cnt FROM turns WHERE scope_key = ?", (scope_key,)).fetchone()
             return int(row["cnt"] or 0) if row else 0
+
+    def count_assistant_turns_since(self, scope_key: str, since_ts: float) -> int:
+        """统计某作用域在指定时间戳之后助手回复的次数（用于当天节日祝福自然控频）。"""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM turns WHERE scope_key = ? AND role = 'assistant' AND created_at >= ?",
+                (scope_key, float(since_ts)),
+            ).fetchone()
+            return int(row["cnt"] or 0) if row else 0
+
+    # ---------- 自定义与自主学习的特殊日子（生日 / 纪念日 / 专属节日） ----------
+
+    def upsert_special_day(
+        self,
+        *,
+        name: str,
+        calendar: str,
+        month: int,
+        day: int,
+        scope_key: str = "",
+        year: int | None = None,
+        greeting_hint: str = "",
+        note: str = "",
+        source: str = "manual",
+        enabled: bool = True,
+    ) -> int | None:
+        """幂等新增或更新一条特殊日子记录；自主学习绝不覆盖用户手动配置。"""
+        clean_name = (name or "").strip()[:40]
+        cal = "lunar" if (calendar or "").strip().lower() == "lunar" else "solar"
+        clean_scope = (scope_key or "").strip()
+        m = int(month)
+        d = int(day)
+        if not clean_name or not (1 <= m <= 12) or not (1 <= d <= (30 if cal == "lunar" else 31)):
+            raise ValueError("特殊日子名称不能为空且月份/日期需合法")
+        y = int(year) if year is not None else None
+        if y is not None and not (1900 <= y <= 2100):
+            y = None
+        src = source if source in ("manual", "learned", "builtin") else "manual"
+        ts = time.time()
+        with closing(self._connect()) as db, db:
+            existing = db.execute(
+                """
+                SELECT id, source FROM special_days
+                WHERE scope_key = ? AND calendar = ? AND month = ? AND day = ? AND name = ?
+                """,
+                (clean_scope, cal, m, d, clean_name),
+            ).fetchone()
+            if existing:
+                if existing["source"] == "manual" and src == "learned":
+                    return int(existing["id"])
+                db.execute(
+                    """
+                    UPDATE special_days
+                    SET year = COALESCE(?, year),
+                        greeting_hint = CASE WHEN ? != '' THEN ? ELSE greeting_hint END,
+                        note = CASE WHEN ? != '' THEN ? ELSE note END,
+                        source = ?,
+                        enabled = ?,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (y, greeting_hint.strip()[:120], greeting_hint.strip()[:120], note.strip()[:200], note.strip()[:200], src, int(enabled), ts, int(existing["id"])),
+                )
+                return int(existing["id"])
+            cur = db.execute(
+                """
+                INSERT INTO special_days (
+                    scope_key, name, calendar, month, day, year,
+                    greeting_hint, note, source, enabled, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_scope,
+                    clean_name,
+                    cal,
+                    m,
+                    d,
+                    y,
+                    greeting_hint.strip()[:120],
+                    note.strip()[:200],
+                    src,
+                    int(enabled),
+                    ts,
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_special_days(
+        self,
+        *,
+        scope_key: str | None = None,
+        include_disabled: bool = True,
+    ) -> list[SpecialDayRecord]:
+        """列出特殊日子记录（scope_key=None 返回全部，指定 scope_key 返回全局+该作用域）。"""
+        with closing(self._connect()) as db:
+            conds: list[str] = []
+            params: list[object] = []
+            if scope_key is not None:
+                conds.append("(scope_key = '' OR scope_key = ?)")
+                params.append(scope_key)
+            if not include_disabled:
+                conds.append("enabled = 1")
+            where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+            rows = db.execute(
+                f"SELECT * FROM special_days {where_sql} ORDER BY calendar ASC, month ASC, day ASC, id ASC",
+                params,
+            ).fetchall()
+        return [
+            SpecialDayRecord(
+                id=int(r["id"]),
+                scope_key=str(r["scope_key"] or ""),
+                name=str(r["name"]),
+                calendar=str(r["calendar"]),
+                month=int(r["month"]),
+                day=int(r["day"]),
+                year=int(r["year"]) if r["year"] is not None else None,
+                greeting_hint=str(r["greeting_hint"] or ""),
+                note=str(r["note"] or ""),
+                source=str(r["source"] or "manual"),
+                enabled=bool(r["enabled"]),
+                created_at=float(r["created_at"] or 0.0),
+                updated_at=float(r["updated_at"] or 0.0),
+            )
+            for r in rows
+        ]
+
+    def delete_special_day(self, sd_id: int) -> bool:
+        """删除一条自定义或自主学习的特殊日子记录。"""
+        with closing(self._connect()) as db, db:
+            cur = db.execute("DELETE FROM special_days WHERE id = ?", (int(sd_id),))
+            return bool(cur.rowcount)
+
+    def sync_special_days_from_memories(self, scope_key: str = "") -> int:
+        """扫描活跃长期记忆中的生日/纪念日并自动幂等写入 special_days（source='learned'）。"""
+        with closing(self._connect()) as db:
+            if scope_key:
+                rows = db.execute(
+                    "SELECT scope_key, content FROM memories WHERE status = 'active' AND scope_key = ?",
+                    (scope_key,),
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT scope_key, content FROM memories WHERE status = 'active'").fetchall()
+        before = {(s.scope_key, s.calendar, s.month, s.day, s.name) for s in self.list_special_days()}
+        added = 0
+        for r in rows:
+            sk = str(r["scope_key"] or "")
+            for item in extract_special_days_from_text(str(r["content"] or "")):
+                sig = (sk, item["calendar"], item["month"], item["day"], item["name"])
+                try:
+                    self.upsert_special_day(
+                        scope_key=sk,
+                        name=item["name"],
+                        calendar=item["calendar"],
+                        month=item["month"],
+                        day=item["day"],
+                        year=item["year"],
+                        greeting_hint=item["greeting_hint"],
+                        note=item["note"],
+                        source="learned",
+                    )
+                    if sig not in before:
+                        before.add(sig)
+                        added += 1
+                except ValueError:
+                    continue
+        return added
 
     def query_turns_history(
         self,
@@ -816,14 +1177,33 @@ class LiteStore:
         now: float | None = None,
         pinned: bool = False,
         trigger_tags: str = "",
+        tier: int | str | None = None,
+        importance: int | None = None,
+        subject: str = "",
+        pending_mythos: bool = False,
+        tier_locked: bool = False,
     ) -> int | None:
         text = content.strip()
         if not text:
             return None
         clean_tags = (trigger_tags or "").strip()[:160]
-        pin_flag = int(bool(pinned))
+        clean_subject = (subject or "").strip()[:40]
+        if tier is None:
+            resolved_tier = TIER_MYTHOS if pinned else TIER_OPUS
+        else:
+            resolved_tier = normalize_tier(tier, default=TIER_MYTHOS if pinned else TIER_OPUS)
+        if pinned:
+            resolved_tier = TIER_MYTHOS
+        pin_flag = 1 if resolved_tier == TIER_MYTHOS else 0
+        pending_flag = 0 if resolved_tier == TIER_MYTHOS else int(bool(pending_mythos))
+        locked_flag = int(bool(tier_locked))
+        imp_val = (
+            default_importance_for_tier(resolved_tier)
+            if importance is None
+            else max(1, min(10, int(importance)))
+        )
         ts = time.time() if now is None else float(now)
-        toks = _tokenize_zh(f"{text} {clean_tags}".strip())
+        toks = _tokenize_zh(f"{text} {clean_subject} {clean_tags}".strip())
         tok_set = set(_tokenize_zh(text).split())
         with closing(self._connect()) as db, db:
             dup = db.execute(
@@ -840,7 +1220,7 @@ class LiteStore:
                 ).fetchall()
                 for row in existing_rows:
                     existing_text = str(row["content"] or "").strip()
-                    if len(existing_text) < 6:
+                    if len(existing_text) < 6 or has_new_detail(existing_text, text):
                         continue
                     if (len(text) >= 8 and len(existing_text) >= 8) and (
                         text in existing_text or existing_text in text
@@ -857,16 +1237,22 @@ class LiteStore:
                 """
                 INSERT INTO memories (
                     scope_key, source, category, content, tokens, status, supersedes_id,
-                    pinned, trigger_tags, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                    pinned, trigger_tags, tier, importance, subject, recall_count, last_recalled_at, pending_mythos, tier_locked,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)
                 """,
-                (scope_key, source, category, text, toks, supersedes_id, pin_flag, clean_tags, ts, ts),
+                (
+                    scope_key, source, category, text, toks, supersedes_id,
+                    pin_flag, clean_tags, resolved_tier, imp_val, clean_subject, pending_flag, locked_flag,
+                    ts, ts,
+                ),
             )
             mem_id = int(cur.lastrowid)
             db.execute(
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (mem_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, mem_id, scope_key, text, subject=clean_subject, trigger_tags=clean_tags)
             return mem_id
 
     def update_memory(
@@ -879,6 +1265,11 @@ class LiteStore:
         now: float | None = None,
         pinned: bool | None = None,
         trigger_tags: str | None = None,
+        tier: int | str | None = None,
+        importance: int | None = None,
+        subject: str | None = None,
+        pending_mythos: bool | None = None,
+        tier_locked: bool | None = None,
     ) -> int | None:
         """将旧记忆标记为 superseded 并写入更正后的新记忆，绝不跨作用域修改。"""
         text = new_content.strip()
@@ -887,12 +1278,46 @@ class LiteStore:
         ts = time.time() if now is None else float(now)
         with closing(self._connect()) as db, db:
             old = db.execute(
-                "SELECT id, category, pinned, trigger_tags FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
+                """
+                SELECT id, category, pinned, trigger_tags, tier, importance, subject,
+                       recall_count, last_recalled_at, pending_mythos, tier_locked
+                FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'
+                """,
                 (target_id, scope_key),
             ).fetchone()
             if not old:
                 return None
-            next_pin = int(bool(old["pinned"])) if pinned is None else int(bool(pinned))
+            if db.execute("SELECT 1 FROM memories WHERE scope_key=? AND status='active' AND content=? AND id<>?",
+                          (scope_key, text, target_id)).fetchone():
+                return None  # 更正目标与另一个有效条目重复，保留原件，不能让约束异常中断回复
+            old_tier = int(old["tier"]) if old["tier"] in (1, 2, 3) else (TIER_MYTHOS if old["pinned"] else TIER_OPUS)
+            old_locked = bool(old["tier_locked"])
+            # 若旧条目已被用户手动锁定且本次是 AI 自主更新，尊重用户手动锁定的层级与评分
+            preserve_locked = (old_locked or bool(old["pinned"])) and source != "manual" and tier_locked is None
+            if preserve_locked:
+                next_tier = old_tier
+            elif tier is not None:
+                next_tier = normalize_tier(tier, default=old_tier)
+            elif pinned is not None:
+                next_tier = TIER_MYTHOS if pinned else (TIER_OPUS if old_tier == TIER_MYTHOS else old_tier)
+            else:
+                next_tier = old_tier
+            next_pin = 1 if next_tier == TIER_MYTHOS else 0
+            next_imp = (
+                int(old["importance"] or default_importance_for_tier(next_tier))
+                if (importance is None or preserve_locked)
+                else max(1, min(10, int(importance)))
+            )
+            next_subject = (
+                str(old["subject"] or "")
+                if subject is None
+                else subject.strip()[:40]
+            )
+            next_pending = (
+                0 if (next_tier == TIER_MYTHOS or preserve_locked)
+                else (int(bool(old["pending_mythos"])) if pending_mythos is None else int(bool(pending_mythos)))
+            )
+            next_locked = int(old_locked if tier_locked is None else bool(tier_locked))
             next_tags = (
                 str(old["trigger_tags"] or "")
                 if trigger_tags is None
@@ -904,21 +1329,29 @@ class LiteStore:
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (target_id,))
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (target_id,))
-            toks = _tokenize_zh(f"{text} {next_tags}".strip())
+            db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (target_id,))
+            toks = _tokenize_zh(f"{text} {next_subject} {next_tags}".strip())
             cur = db.execute(
                 """
                 INSERT INTO memories (
                     scope_key, source, category, content, tokens, status, supersedes_id,
-                    pinned, trigger_tags, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+                    pinned, trigger_tags, tier, importance, subject, recall_count, last_recalled_at, pending_mythos, tier_locked,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (scope_key, source, old["category"], text, toks, target_id, next_pin, next_tags, ts, ts),
+                (
+                    scope_key, source, old["category"], text, toks, target_id,
+                    next_pin, next_tags, next_tier, next_imp, next_subject,
+                    int(old["recall_count"] or 0), float(old["last_recalled_at"] or 0.0), next_pending, next_locked,
+                    ts, ts,
+                ),
             )
             mem_id = int(cur.lastrowid)
             db.execute(
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (mem_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, mem_id, scope_key, text, subject=next_subject, trigger_tags=next_tags)
             return mem_id
 
     def set_memory_pin(
@@ -928,8 +1361,13 @@ class LiteStore:
         *,
         pinned: bool | None = None,
         trigger_tags: str | None = None,
+        tier: int | str | None = None,
+        importance: int | None = None,
+        subject: str | None = None,
+        pending_mythos: bool | None = None,
+        tier_locked: bool | None = None,
     ) -> MemoryRecord | None:
-        """原地更新活跃记忆的置顶状态或触发词，不产生 superseded 历史版本。"""
+        """原地更新活跃记忆的层级（Mythos/Opus/Sonnet）、评分、主语、置顶、手动锁或触发词，不产生 superseded 历史版本。"""
         with closing(self._connect()) as db, db:
             row = db.execute(
                 "SELECT * FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
@@ -937,17 +1375,41 @@ class LiteStore:
             ).fetchone()
             if not row:
                 return None
-            next_pin = int(bool(row["pinned"])) if pinned is None else int(bool(pinned))
+            old_tier = int(row["tier"]) if row["tier"] in (1, 2, 3) else (TIER_MYTHOS if row["pinned"] else TIER_OPUS)
+            if tier is not None:
+                next_tier = normalize_tier(tier, default=old_tier)
+            elif pinned is not None:
+                next_tier = TIER_MYTHOS if pinned else (TIER_OPUS if old_tier == TIER_MYTHOS else old_tier)
+            else:
+                next_tier = old_tier
+            next_pin = 1 if next_tier == TIER_MYTHOS else 0
+            if importance is not None:
+                next_imp = max(1, min(10, int(importance)))
+            elif tier is not None and next_tier != old_tier:
+                next_imp = default_importance_for_tier(next_tier)
+            else:
+                next_imp = int(row["importance"] or default_importance_for_tier(next_tier))
+            next_subject = str(row["subject"] or "") if subject is None else subject.strip()[:40]
+            next_pending = (
+                0 if next_tier == TIER_MYTHOS
+                else (int(bool(row["pending_mythos"])) if pending_mythos is None else int(bool(pending_mythos)))
+            )
+            next_locked = int(bool(row["tier_locked"]) if tier_locked is None else bool(tier_locked))
             next_tags = (
                 str(row["trigger_tags"] or "")
                 if trigger_tags is None
                 else trigger_tags.strip()[:160]
             )
-            toks = _tokenize_zh(f"{row['content']} {next_tags}".strip())
+            toks = _tokenize_zh(f"{row['content']} {next_subject} {next_tags}".strip())
             ts = time.time()
             db.execute(
-                "UPDATE memories SET pinned = ?, trigger_tags = ?, tokens = ?, updated_at = ? WHERE id = ?",
-                (next_pin, next_tags, toks, ts, memory_id),
+                """
+                UPDATE memories
+                SET pinned = ?, trigger_tags = ?, tier = ?, importance = ?, subject = ?,
+                    pending_mythos = ?, tier_locked = ?, tokens = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_pin, next_tags, next_tier, next_imp, next_subject, next_pending, next_locked, toks, ts, memory_id),
             )
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
             db.execute(
@@ -958,13 +1420,13 @@ class LiteStore:
             return self._row_to_memory(updated) if updated else None
 
     def list_pinned_memories(self, scope_key: str, *, limit: int = 12) -> list[MemoryRecord]:
-        """列出指定作用域的高优先级常驻置顶记忆。"""
+        """列出指定作用域的 Mythos 核心常驻记忆（tier = 1 / pinned = 1）。"""
         with closing(self._connect()) as db:
             rows = db.execute(
                 """
                 SELECT * FROM memories
-                WHERE scope_key = ? AND status = 'active' AND pinned = 1
-                ORDER BY updated_at DESC, id DESC
+                WHERE scope_key = ? AND status = 'active' AND (tier = 1 OR pinned = 1)
+                ORDER BY importance DESC, updated_at DESC, id DESC
                 LIMIT ?
                 """,
                 (scope_key, limit),
@@ -972,26 +1434,150 @@ class LiteStore:
         return [self._row_to_memory(r) for r in rows]
 
     def count_pinned_memories(self, scope_key: str, *, status: str = "active") -> int:
-        """统计指定作用域常驻置顶记忆条数。"""
+        """统计指定作用域 Mythos 核心记忆条数。"""
         with closing(self._connect()) as db:
             row = db.execute(
-                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = ? AND pinned = 1",
+                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = ? AND (tier = 1 OR pinned = 1)",
                 (scope_key, status),
             ).fetchone()
         return int(row["cnt"]) if row else 0
 
-    def apply_memory_op(self, scope_key: str, op: dict) -> int | None:
+    def count_memories_by_tier(self, scope_key: str, *, status: str = "active") -> dict[str, int]:
+        """统计指定作用域 Mythos / Opus / Sonnet 及待确认 Mythos 候选条数。"""
+        counts = {"mythos": 0, "opus": 0, "sonnet": 0, "pending_mythos": 0}
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT tier, pending_mythos, COUNT(*) AS cnt
+                FROM memories
+                WHERE scope_key = ? AND status = ?
+                GROUP BY tier, pending_mythos
+                """,
+                (scope_key, status),
+            ).fetchall()
+        for r in rows:
+            t = int(r["tier"] or TIER_OPUS)
+            cnt = int(r["cnt"] or 0)
+            name = TIER_NAMES.get(t, "opus")
+            counts[name] = counts.get(name, 0) + cnt
+            if int(r["pending_mythos"] or 0) and t != TIER_MYTHOS:
+                counts["pending_mythos"] += cnt
+        return counts
+
+    def get_tier_classified_at(self, scope_key: str) -> float:
+        """读取指定作用域上次完成自动/手动分级的时间戳（0 表示从未分级）。"""
+        raw = self.get_kv(f"memory_tier_classified_at:{scope_key}")
+        if not raw:
+            return 0.0
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+
+    def set_tier_classified_at(self, scope_key: str, ts: float | None = None) -> None:
+        self.set_kv(f"memory_tier_classified_at:{scope_key}", f"{time.time() if ts is None else float(ts):.3f}")
+
+    def count_unlocked_memories(self, scope_key: str) -> int:
+        """统计指定作用域可参与自动分级的未锁定活跃记忆条数。"""
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT COUNT(*) AS cnt FROM memories WHERE scope_key = ? AND status = 'active' AND tier_locked = 0",
+                (scope_key,),
+            ).fetchone()
+        return int(row["cnt"] or 0) if row else 0
+
+    def apply_memory_op(self, scope_key: str, op: dict, *, default_subject: str = "") -> int | None:
+        """执行模型产出的记忆增/改指令：全自动直通落位 Mythos/Opus/Sonnet（遵守单作用域 12 槽 Mythos 上限，超槽转待确认提醒）。"""
         action = (op or {}).get("action", "none")
         content = str((op or {}).get("content", "")).strip()
         target_id = (op or {}).get("target_id")
+        tags = clean_tags((op or {}).get("trigger_tags"))
+        raw_tier = (op or {}).get("tier")
+        requested_tier = normalize_tier(raw_tier, default=TIER_OPUS) if raw_tier is not None else TIER_OPUS
+        raw_imp = (op or {}).get("importance")
+        imp = int(raw_imp) if isinstance(raw_imp, int) and not isinstance(raw_imp, bool) else None
+        subject = str((op or {}).get("subject") or default_subject or "").strip()[:40]
+
+        # 全自动直通策略：Mythos 未满 12 槽直接落位生效；满 12 槽后自动落为 Opus★8+pending_mythos 防挤爆常驻位
+        pending_mythos = False
+        effective_tier = requested_tier
+        if requested_tier == TIER_MYTHOS:
+            cur_mythos = self.count_pinned_memories(scope_key, status="active")
+            if cur_mythos < MAX_MYTHOS_PER_SCOPE:
+                effective_tier = TIER_MYTHOS
+                pending_mythos = False
+                imp = max(9, imp or 9)
+            else:
+                effective_tier = TIER_OPUS
+                pending_mythos = True
+                imp = max(8, imp or 8)
+        elif imp is None:
+            imp = default_importance_for_tier(effective_tier)
+
         if action == "add" and content:
-            return self.add_memory(scope_key, content, source="learned", category="group_note")
-        if action == "update" and content and isinstance(target_id, int):
-            updated = self.update_memory(scope_key, target_id, content, source="learned")
-            if updated is not None:
-                return updated
-            return self.add_memory(scope_key, content, source="learned", category="group_note")
+            return self.add_memory(
+                scope_key,
+                content,
+                source="learned",
+                category="group_note",
+                tier=effective_tier,
+                importance=imp,
+                subject=subject,
+                trigger_tags=tags,
+                pending_mythos=pending_mythos,
+            )
+        if action == "update" and content and type(target_id) is int and 0 < target_id < 2**63:
+            return self.update_memory(
+                scope_key,
+                target_id,
+                content,
+                source="learned",
+                tier=effective_tier if raw_tier is not None else None,
+                importance=imp if raw_imp is not None else None,
+                subject=subject if op.get("subject") else None,
+                trigger_tags=tags or None,
+                pending_mythos=pending_mythos if pending_mythos else None,
+            )
         return None
+
+    def record_memory_recalls(
+        self,
+        scope_key: str,
+        memory_ids: Sequence[int],
+        *,
+        now: float | None = None,
+    ) -> list[int]:
+        """记录本轮被召回记忆的命中次数与时间；Sonnet 细节若跨天累计被回忆 ≥ 3 次，自动晋升为 Opus。"""
+        unique_ids = [int(mid) for mid in dict.fromkeys(memory_ids) if int(mid) > 0]
+        if not unique_ids:
+            return []
+        ts = time.time() if now is None else float(now)
+        promoted: list[int] = []
+        with closing(self._connect()) as db, db:
+            for mid in unique_ids:
+                row = db.execute(
+                    "SELECT tier, importance, recall_count, last_recalled_at, tier_locked FROM memories WHERE id = ? AND scope_key = ? AND status = 'active'",
+                    (mid, scope_key),
+                ).fetchone()
+                if not row:
+                    continue
+                cur_tier = int(row["tier"] or TIER_OPUS)
+                cur_imp = int(row["importance"] or default_importance_for_tier(cur_tier))
+                cur_cnt = int(row["recall_count"] or 0)
+                last_at = float(row["last_recalled_at"] or 0.0)
+                next_cnt = cur_cnt + 1
+                next_tier = cur_tier
+                next_imp = cur_imp
+                # 跨天回温（距上次命中 ≥ 18 小时）且累计命中 ≥ 3 次：Sonnet 自动晋升为 Opus
+                if cur_tier == TIER_SONNET and not row["tier_locked"] and next_cnt >= 3 and (last_at > 0 and (ts - last_at) >= 18 * 3600):
+                    next_tier = TIER_OPUS
+                    next_imp = max(cur_imp, 5)
+                    promoted.append(mid)
+                db.execute(
+                    "UPDATE memories SET tier = ?, importance = ?, recall_count = ?, last_recalled_at = ? WHERE id = ?",
+                    (next_tier, next_imp, next_cnt, ts, mid),
+                )
+        return promoted
 
     def import_legacy(self, scope_key: str, items: Iterable[tuple[str, str]]) -> int:
         """幂等导入历史记忆列表 `[(category, content), ...]`。"""
@@ -1025,7 +1611,7 @@ class LiteStore:
                         """
                         SELECT m.*
                         FROM memories_fts f
-                        JOIN memories m ON m.id = f.memory_id
+                        CROSS JOIN memories m ON m.id = f.memory_id
                         WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
                           AND memories_fts MATCH ?
                         ORDER BY bm25(memories_fts), m.id DESC
@@ -1107,7 +1693,7 @@ class LiteStore:
                     """
                     SELECT m.*
                     FROM memories_fts f
-                    JOIN memories m ON m.id = f.memory_id
+                    CROSS JOIN memories m ON m.id = f.memory_id
                     WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
                       AND memories_fts MATCH ?
                     ORDER BY bm25(memories_fts), m.pinned DESC, m.id DESC
@@ -1133,18 +1719,29 @@ class LiteStore:
         status: str = "active",
         source: str = "",
         only_pinned: bool = False,
+        tier: int | None = None,
+        only_pending_mythos: bool = False,
     ) -> list[MemoryRecord]:
-        """按置顶优先、最近更新倒序列出指定作用域的记忆，支持按来源或置顶筛选。"""
+        """按层级（Mythos→Opus→Sonnet）、待确认候选优先、重要度与最近更新倒序列出记忆。"""
         clean_source = source.strip()
-        pin_only = only_pinned or clean_source == "pinned"
+        pin_only = only_pinned or clean_source in ("pinned", "mythos")
         sql = "SELECT * FROM memories WHERE scope_key = ? AND status = ?"
         params: list[object] = [scope_key, status]
-        if pin_only:
-            sql += " AND pinned = 1"
+        if only_pending_mythos or clean_source == "pending_mythos":
+            sql += " AND pending_mythos = 1 AND tier != 1"
+        elif pin_only or tier == TIER_MYTHOS:
+            sql += " AND (tier = 1 OR pinned = 1)"
+        elif tier in (TIER_OPUS, TIER_SONNET):
+            sql += " AND tier = ?"
+            params.append(int(tier))
+        elif clean_source == "opus":
+            sql += " AND tier = 2"
+        elif clean_source == "sonnet":
+            sql += " AND tier = 3"
         elif clean_source:
             sql += " AND source = ?"
             params.append(clean_source)
-        sql += " ORDER BY pinned DESC, updated_at DESC, id DESC"
+        sql += " ORDER BY tier ASC, pending_mythos DESC, importance DESC, updated_at DESC, id DESC"
         with closing(self._connect()) as db:
             rows = db.execute(sql, params).fetchall()
         return [self._row_to_memory(r) for r in rows]
@@ -1173,6 +1770,8 @@ class LiteStore:
                 "UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ? AND scope_key = ? AND status = 'active'",
                 (ts, memory_id, scope_key),
             )
+            if not cur.rowcount:
+                return False
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (memory_id,))
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
             return bool(cur.rowcount)
@@ -1182,6 +1781,7 @@ class LiteStore:
         with closing(self._connect()) as db, db:
             cur = db.execute("DELETE FROM turns WHERE scope_key = ?", (scope_key,))
             db.execute("DELETE FROM turn_episodes WHERE scope_key = ?", (scope_key,))
+            db.execute("DELETE FROM ref_index WHERE scope_key = ?", (scope_key,))
             db.execute("DELETE FROM session_summaries WHERE scope_key = ?", (scope_key,))
             return int(cur.rowcount)
 
@@ -1481,8 +2081,7 @@ class LiteStore:
 
     @staticmethod
     def memory_embed_text(rec: MemoryRecord) -> str:
-        tags = (rec.trigger_tags or "").strip()
-        return f"{rec.content} | 触发词：{tags}" if tags else rec.content
+        return memory_document(rec.content, rec.trigger_tags or "")
 
     @staticmethod
     def sticker_embed_text(rec: StickerRecord) -> str:
@@ -1576,19 +2175,265 @@ class LiteStore:
                   AND v.model = ? AND v.dim = ?
                 """,
                 (scope_key, model, int(dim)),
-            ).fetchall()
-        for r in rows:
-            mid = int(r["id"])
-            if mid in exclude_set:
-                continue
-            vec = unpack_vector(r["v_vec"])
-            score = cosine_dot(query_vec, vec)
-            if score >= best_score:
-                best_score = score
-                best_rec = self._row_to_memory(r)
+            )
+            for r in rows:
+                mid = int(r["id"])
+                if mid in exclude_set:
+                    continue
+                vec = unpack_vector(r["v_vec"])
+                score = cosine_dot(query_vec, vec)
+                if score >= best_score:
+                    best_score = score
+                    best_rec = self._row_to_memory(r)
         if best_rec is None:
             return None
         return best_rec, best_score
+
+    def find_conflict_candidate_memory(
+        self,
+        scope_key: str,
+        query_vec: array.array,
+        *,
+        model: str,
+        dim: int,
+        subject: str = "",
+        min_score: float = 0.78,
+        exclude_ids: Iterable[int] = (),
+    ) -> tuple[MemoryRecord, float] | None:
+        """查找可能被新事实覆写的非置顶、未锁定同主体相似记忆（绝不触碰 pinned/tier_locked）。"""
+        if not query_vec:
+            return None
+        exclude_set = set(exclude_ids)
+        norm_subj = (subject or "").strip().casefold()
+        best_rec: MemoryRecord | None = None
+        best_score = float(min_score)
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT m.*, v.vec AS v_vec
+                FROM memories m
+                JOIN memory_vectors v ON v.memory_id = m.id
+                WHERE m.scope_key = ? AND m.status = 'active'
+                  AND m.pinned = 0 AND m.tier_locked = 0
+                  AND m.category != 'entity_dossier'
+                  AND v.model = ? AND v.dim = ?
+                """,
+                (scope_key, model, int(dim)),
+            )
+            for r in rows:
+                mid = int(r["id"])
+                if mid in exclude_set:
+                    continue
+                rec_subj = str(r["subject"] or "").strip().casefold()
+                if norm_subj and rec_subj and rec_subj != norm_subj:
+                    continue
+                vec = unpack_vector(r["v_vec"])
+                score = cosine_dot(query_vec, vec)
+                if score >= best_score:
+                    best_score = score
+                    best_rec = self._row_to_memory(r)
+        if best_rec is None:
+            return None
+        return best_rec, best_score
+
+    def list_subject_groups_for_dossier(
+        self,
+        scope_key: str,
+        *,
+        min_items: int = 4,
+        min_chars: int = 160,
+        max_per_group: int = 12,
+    ) -> list[tuple[str, list[MemoryRecord]]]:
+        """按非空 subject 聚合同作用域非置顶、未锁定活跃记忆，返回达到实体档案卡蒸馏阈值的分组。"""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """
+                SELECT * FROM memories
+                WHERE scope_key = ? AND status = 'active'
+                  AND pinned = 0 AND tier_locked = 0
+                  AND TRIM(COALESCE(subject, '')) != ''
+                ORDER BY
+                  CASE WHEN category = 'entity_dossier' THEN 0 ELSE 1 END,
+                  importance DESC, updated_at DESC, id DESC
+                """,
+                (scope_key,),
+            ).fetchall()
+        grouped: dict[str, list[MemoryRecord]] = {}
+        display_name: dict[str, str] = {}
+        for r in rows:
+            rec = self._row_to_memory(r)
+            key = rec.subject.strip().casefold()
+            if not key or key in {"大肥鱼", "本鱼"}:
+                continue
+            display_name.setdefault(key, rec.subject.strip())
+            grouped.setdefault(key, []).append(rec)
+
+        result: list[tuple[str, list[MemoryRecord]]] = []
+        for key, items in grouped.items():
+            non_dossier = [m for m in items if m.category != "entity_dossier"]
+            if len(non_dossier) < max(3, int(min_items)):
+                continue
+            total_chars = sum(len(m.content) for m in non_dossier)
+            if total_chars < max(80, int(min_chars)):
+                continue
+            # 若已有旧实体卡，一并带入本次增量融合，最多处理 max_per_group 条
+            result.append((display_name[key], items[:max_per_group]))
+        result.sort(key=lambda pair: (-len(pair[1]), -sum(len(m.content) for m in pair[1])))
+        return result
+
+    @staticmethod
+    def _sync_memory_graph_edges(
+        db: sqlite3.Connection,
+        memory_id: int,
+        scope_key: str,
+        content: str,
+        *,
+        subject: str = "",
+        trigger_tags: str = "",
+    ) -> int:
+        """在事务内同步单条活跃记忆的海马体实体图谱边。"""
+        mid = int(memory_id)
+        db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (mid,))
+        nodes = extract_entity_nodes(content, subject=subject, trigger_tags=trigger_tags)
+        if not nodes:
+            return 0
+        db.executemany(
+            "INSERT OR REPLACE INTO memory_graph_edges (memory_id, scope_key, entity, weight) VALUES (?, ?, ?, ?)",
+            [(mid, scope_key, ent, w) for ent, w in nodes],
+        )
+        return len(nodes)
+
+    def backfill_memory_graph(self, *, limit: int = 2000) -> int:
+        """幂等回填存量活跃记忆的海马体图谱边（毫秒级纯本地执行，老库零感知升级）。"""
+        with closing(self._connect()) as db, db:
+            rows = db.execute(
+                """
+                SELECT m.id, m.scope_key, m.content, m.subject, m.trigger_tags
+                FROM memories m
+                WHERE m.status = 'active'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_graph_edges g WHERE g.memory_id = m.id
+                  )
+                ORDER BY m.id DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            rebuilt = 0
+            for r in rows:
+                if self._sync_memory_graph_edges(
+                    db,
+                    int(r["id"]),
+                    str(r["scope_key"]),
+                    str(r["content"] or ""),
+                    subject=str(r["subject"] or ""),
+                    trigger_tags=str(r["trigger_tags"] or ""),
+                ):
+                    rebuilt += 1
+            return rebuilt
+
+    def get_memory_graph_stats(self, scope_key: str, *, top_entities: int = 12) -> dict:
+        """返回当前作用域海马体图谱规模、高频关联实体节点与已蒸馏实体档案卡概览。"""
+        with closing(self._connect()) as db:
+            cnt_row = db.execute(
+                """
+                SELECT COUNT(*) AS edges_cnt,
+                       COUNT(DISTINCT g.memory_id) AS mems_cnt,
+                       COUNT(DISTINCT g.entity) AS ents_cnt
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                """,
+                (scope_key, scope_key),
+            ).fetchone()
+            top_rows = db.execute(
+                """
+                SELECT g.entity, COUNT(DISTINCT g.memory_id) AS mem_cnt
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                GROUP BY g.entity
+                ORDER BY mem_cnt DESC, g.entity ASC
+                LIMIT ?
+                """,
+                (scope_key, scope_key, max(1, int(top_entities))),
+            ).fetchall()
+            dossier_rows = db.execute(
+                """
+                SELECT id, subject, content, trigger_tags, updated_at
+                FROM memories
+                WHERE scope_key = ? AND status = 'active' AND category = 'entity_dossier'
+                ORDER BY updated_at DESC, id DESC
+                LIMIT 12
+                """,
+                (scope_key,),
+            ).fetchall()
+        return {
+            "edges_count": int(cnt_row["edges_cnt"] or 0) if cnt_row else 0,
+            "indexed_memories": int(cnt_row["mems_cnt"] or 0) if cnt_row else 0,
+            "unique_entities": int(cnt_row["ents_cnt"] or 0) if cnt_row else 0,
+            "dossiers_count": len(dossier_rows),
+            "top_entities": [
+                {"entity": str(r["entity"]), "count": int(r["mem_cnt"] or 0)}
+                for r in top_rows
+            ],
+            "dossiers": [
+                {
+                    "id": int(r["id"]),
+                    "subject": str(r["subject"] or ""),
+                    "content": str(r["content"] or ""),
+                    "trigger_tags": str(r["trigger_tags"] or ""),
+                    "updated_at": float(r["updated_at"] or 0.0),
+                }
+                for r in dossier_rows
+            ],
+        }
+
+    def graph_expand_memories(
+        self,
+        scope_key: str,
+        query_text: str,
+        *,
+        seed_memory_ids: Sequence[int] = (),
+        exclude_ids: Iterable[int] = (),
+        limit: int = 12,
+    ) -> list[tuple[MemoryRecord, float]]:
+        """基于 SQLite memory_graph_edges 执行 <5ms 的 1~2 跳海马体多跳联想召回。"""
+        q_ents = extract_query_entities(query_text)
+        seeds = [int(x) for x in seed_memory_ids if int(x) > 0]
+        if not q_ents and not seeds:
+            return []
+        with closing(self._connect()) as db:
+            edge_rows = db.execute(
+                """
+                SELECT g.memory_id, g.entity, g.weight
+                FROM memory_graph_edges g
+                JOIN memories m ON m.id = g.memory_id
+                WHERE g.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
+                """,
+                (scope_key, scope_key),
+            ).fetchall()
+            if not edge_rows:
+                return []
+            ranked = expand_graph_ppr(
+                query_entities=q_ents,
+                seed_memory_ids=seeds,
+                edges=((int(r["memory_id"]), str(r["entity"]), float(r["weight"])) for r in edge_rows),
+                exclude_ids=exclude_ids,
+                max_results=max(1, int(limit)),
+            )
+            if not ranked:
+                return []
+            ids = [mid for mid, _sc in ranked]
+            placeholders = ",".join("?" for _ in ids)
+            rec_map = {
+                int(row["id"]): self._row_to_memory(row)
+                for row in db.execute(
+                    f"SELECT * FROM memories WHERE scope_key=? AND status='active' AND id IN ({placeholders})",
+                    (scope_key, *ids),
+                )
+            }
+            return [(rec_map[mid], sc) for mid, sc in ranked if mid in rec_map]
 
     def hybrid_search_memories(
         self,
@@ -1602,14 +2447,36 @@ class LiteStore:
         exclude_ids: Iterable[int] = (),
         min_vec_score: float = 0.48,
         include_fallback: bool = True,
+        sender_label: str = "",
+        is_owner: bool = False,
     ) -> tuple[list[MemoryRecord], dict[int, float]]:
-        """RRF 融合向量语义检索 + FTS5 字面检索 + 可选最新保底；无向量时自动退化为 search_memories。"""
+        """三路 RRF 融合：向量语义检索 + FTS5 字面检索 + SQLite 海马体 2 跳图谱联想 + 重要度/说话人加权。"""
         if query_vec is None or not query_vec:
-            if not include_fallback:
-                return self.search_memories_for_draft(
-                    scope_key, query_text, exclude_ids=exclude_ids, limit=limit
-                ), {}
-            return self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids), {}
+            base_recs = (
+                self.search_memories_for_draft(scope_key, query_text, exclude_ids=exclude_ids, limit=limit)
+                if not include_fallback
+                else self.search_memories(scope_key, query_text, limit=limit, exclude_ids=exclude_ids)
+            )
+            if not query_text.strip():
+                return base_recs, {}
+            # 无向量降级路径也启用本地 2 跳海马体图谱扩展（补齐多跳隐式关联，零网络耗时）
+            seed_ids = [m.id for m in base_recs[:6]]
+            graph_hits = self.graph_expand_memories(
+                scope_key,
+                query_text,
+                seed_memory_ids=seed_ids,
+                exclude_ids=exclude_ids,
+                limit=max(6, limit // 2),
+            )
+            if not graph_hits:
+                return base_recs, {}
+            merged: list[MemoryRecord] = list(base_recs)
+            seen = {m.id for m in merged}
+            for rec, _sc in graph_hits:
+                if rec.id not in seen:
+                    merged.append(rec)
+                    seen.add(rec.id)
+            return merged[:limit], {}
 
         exclude_set = set(exclude_ids)
         records_by_id: dict[int, MemoryRecord] = {}
@@ -1623,26 +2490,30 @@ class LiteStore:
             # 1) 全作用域活跃记忆向量粗排（突破 40 条窗口限制）
             v_rows = db.execute(
                 """
-                SELECT m.*, v.vec AS v_vec
+                SELECT m.id, v.vec AS v_vec
                 FROM memories m
                 JOIN memory_vectors v ON v.memory_id = m.id
                 WHERE m.scope_key = ? AND m.status = 'active'
                   AND v.model = ? AND v.dim = ?
                 """,
                 (scope_key, model, int(dim)),
-            ).fetchall()
-            scored: list[tuple[float, int]] = []
+            )
             for r in v_rows:
                 mid = int(r["id"])
                 if mid in exclude_set:
                     continue
                 sim = cosine_dot(query_vec, unpack_vector(r["v_vec"]))
                 if sim >= min_vec_score:
-                    records_by_id[mid] = self._row_to_memory(r)
                     vec_scores[mid] = sim
-                    scored.append((sim, mid))
-            scored.sort(key=lambda pair: (-pair[0], -pair[1]))
-            vec_ranked = [mid for _, mid in scored[:20]]
+            candidates = heapq.nlargest(20, vec_scores, key=lambda mid: (vec_scores[mid], mid))
+            if candidates:
+                ids = ",".join("?" for _ in candidates)
+                for row in db.execute(
+                    f"SELECT * FROM memories WHERE scope_key=? AND status='active' AND id IN ({ids})",
+                    (scope_key, *candidates),
+                ):
+                    records_by_id[row["id"]] = self._row_to_memory(row)
+                vec_ranked = [mid for mid in candidates if mid in records_by_id]
 
             # 2) FTS5 精确/2-gram 字面检索
             terms = _extract_query_terms(query_text)
@@ -1653,7 +2524,7 @@ class LiteStore:
                         """
                         SELECT m.*
                         FROM memories_fts f
-                        JOIN memories m ON m.id = f.memory_id
+                        CROSS JOIN memories m ON m.id = f.memory_id
                         WHERE f.scope_key = ? AND m.scope_key = ? AND m.status = 'active'
                           AND memories_fts MATCH ?
                         ORDER BY bm25(memories_fts), m.id DESC
@@ -1693,20 +2564,61 @@ class LiteStore:
                     if len(learned_fallback) >= 3:
                         break
 
-        # 4) RRF 融合 + 温和近因加权（0.002 级别，确保语义相关性绝对主导）
+        # 3.5) 海马体 2 跳图谱联想（从向量与 FTS 种子顺藤摸瓜补齐多跳隐藏关联记忆）
+        graph_ranked: list[int] = []
+        if query_text.strip() or vec_ranked or fts_ranked:
+            seed_for_graph = list(dict.fromkeys([*vec_ranked[:4], *fts_ranked[:4]]))
+            for rec, _gsc in self.graph_expand_memories(
+                scope_key,
+                query_text,
+                seed_memory_ids=seed_for_graph,
+                exclude_ids=exclude_set,
+                limit=10,
+            ):
+                records_by_id.setdefault(rec.id, rec)
+                graph_ranked.append(rec.id)
+
+        # 4) 三路 RRF 融合（向量 + FTS5 + 海马体图谱）+ 重要度/说话人匹配加权 + Sonnet 半衰期衰减
         rrf_k = 60.0
         fused: dict[int, float] = {}
         for rank, mid in enumerate(vec_ranked):
             fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
         for rank, mid in enumerate(fts_ranked):
             fused[mid] = fused.get(mid, 0.0) + 1.0 / (rrf_k + rank + 1.0)
+        for rank, mid in enumerate(graph_ranked):
+            fused[mid] = fused.get(mid, 0.0) + 0.72 / (rrf_k + rank + 1.0)
         for mid in learned_fallback:
             fused[mid] = fused.get(mid, 0.0) + 0.005
 
+        speaker_tokens: set[str] = set()
+        clean_sender = (sender_label or "").strip()
+        if clean_sender:
+            speaker_tokens.add(clean_sender)
+            base_sender = clean_sender.split("（", 1)[0].split("(", 1)[0].strip()
+            if len(base_sender) >= 2:
+                speaker_tokens.add(base_sender)
+        if is_owner:
+            speaker_tokens.add("主人")
+
         for mid in list(fused):
             rec = records_by_id[mid]
-            age_days = max(0.0, (now_ts - float(rec.updated_at or rec.created_at or 0.0)) / 86400.0)
-            fused[mid] += 0.002 / (1.0 + age_days / 30.0)
+            last_touch = max(float(rec.updated_at or 0.0), float(rec.last_recalled_at or 0.0), float(rec.created_at or 0.0))
+            age_days = max(0.0, (now_ts - last_touch) / 86400.0)
+            imp_bonus = (max(1, min(10, int(rec.importance))) / 10.0) * 0.005
+            recency_bonus = 0.002 / (1.0 + age_days / 30.0)
+            speaker_bonus = 0.0
+            if speaker_tokens:
+                subj = (rec.subject or "").strip()
+                if (subj and any(tok in subj or subj in tok for tok in speaker_tokens)) or any(
+                    rec.content.startswith(tok) for tok in speaker_tokens
+                ):
+                    speaker_bonus = 0.008
+            score = fused[mid] + imp_bonus + recency_bonus + speaker_bonus
+            # Sonnet 细节层应用温和 35 天半衰期衰减（未常被回忆的老细节自然退后）
+            if rec.tier == TIER_SONNET and age_days > 7.0:
+                decay = 0.5 ** ((age_days - 7.0) / 35.0)
+                score *= (0.45 + 0.55 * decay)
+            fused[mid] = score
 
         ordered_ids = sorted(
             fused.keys(),
@@ -1767,104 +2679,78 @@ class LiteStore:
         min_chars: int = 25,
         exclude_recent_turns: int = 12,
     ) -> int:
-        """将超过近期窗口的历史对话按 15 分钟断档切片幂等写入 turn_episodes（保留已有向量）。"""
-        with closing(self._connect()) as db:
-            rows = db.execute(
-                """
-                SELECT id, role, sender_label, content, image_note, created_at
-                FROM turns
-                WHERE scope_key = ?
-                ORDER BY id ASC
-                """,
-                (scope_key,),
-            ).fetchall()
-
-        if exclude_recent_turns > 0:
-            if len(rows) <= exclude_recent_turns:
-                return 0
-            rows = rows[:-exclude_recent_turns]
-        if len(rows) < min_turns:
-            return 0
-
-        # 先按时间断档分成自然对话段
-        sessions: list[list[sqlite3.Row]] = []
-        cur: list[sqlite3.Row] = []
-        prev_ts = 0.0
-        for r in rows:
-            ts = float(r["created_at"] or 0.0)
-            if cur and (ts - prev_ts) >= topic_gap_sec:
-                sessions.append(cur)
-                cur = []
-            cur.append(r)
-            prev_ts = ts
-        if cur:
-            sessions.append(cur)
-
-        def _fmt_turn(r: sqlite3.Row) -> str:
-            who = "大肥鱼" if r["role"] == "assistant" else (str(r["sender_label"] or "").strip() or "群友")
-            body = str(r["content"] or "").strip().replace("\n", " ")
-            extra = f" [{r['image_note']}]" if r["image_note"] else ""
-            return f"{who}: {body}{extra}"
-
-        episodes_to_insert: list[tuple] = []
-        now_ts = time.time()
+        """只从上次最后一段的起点向后切片。保留已向量化的历史，并在隐私边界处断开。"""
+        max_turns = max(1, max_turns)
         safe_overlap = max(0, min(overlap_turns, max_turns - 1))
-
-        for seg in sessions:
-            idx = 0
-            seg_len = len(seg)
-            while idx < seg_len:
-                chunk: list[sqlite3.Row] = []
-                char_sum = 0
-                j = idx
-                while j < seg_len and len(chunk) < max_turns:
-                    line = _fmt_turn(seg[j])
-                    if chunk and char_sum + len(line) > max_chars:
-                        break
-                    chunk.append(seg[j])
-                    char_sum += len(line)
-                    j += 1
-                if not chunk:
-                    chunk = [seg[idx]]
-                    j = idx + 1
-                raw_text_len = sum(len(str(x["content"] or "").strip()) for x in chunk)
-                if len(chunk) >= min_turns and raw_text_len >= min_chars:
-                    body = "\n".join(_fmt_turn(x) for x in chunk)
-                    episodes_to_insert.append(
-                        (
-                            scope_key,
-                            int(chunk[0]["id"]),
-                            int(chunk[-1]["id"]),
-                            float(chunk[0]["created_at"] or 0.0),
-                            float(chunk[-1]["created_at"] or 0.0),
-                            len(chunk),
-                            body,
-                            content_sha1(body),
-                            now_ts,
-                        )
-                    )
-                if j >= seg_len:
-                    break
-                next_idx = max(idx + 1, j - safe_overlap)
-                idx = next_idx
-
-        if not episodes_to_insert:
-            return 0
-        inserted = 0
+        now_ts = time.time()
         with closing(self._connect()) as db, db:
-            for item in episodes_to_insert:
-                cur_exec = db.execute(
-                    """
-                    INSERT OR IGNORE INTO turn_episodes (
+            tail = db.execute(
+                "SELECT id FROM turns WHERE scope_key=? ORDER BY id DESC LIMIT 1 OFFSET ?",
+                (scope_key, max(0, exclude_recent_turns)),
+            ).fetchone()
+            if not tail:
+                return 0
+            last = db.execute(
+                "SELECT start_turn_id,end_turn_id FROM turn_episodes WHERE scope_key=? AND end_turn_id<=? "
+                "ORDER BY end_turn_id DESC LIMIT 1", (scope_key, tail[0]),
+            ).fetchone()
+            if last and last["end_turn_id"] == tail[0]:
+                return 0
+            start = last["start_turn_id"] if last else 0
+            covered = last["end_turn_id"] if last else 0
+            cursor = db.execute(
+                "SELECT id,role,sender_id,sender_label,content,image_note,created_at,exclude_recall "
+                "FROM turns WHERE scope_key=? AND id>=? AND id<=? ORDER BY id",
+                (scope_key, start, tail[0]),
+            )
+            # 只保留一个小窗口，避免长历史在内存里同时展开成原始记录、分组和文本三份。
+            chunk: list[tuple[sqlite3.Row, str]] = []
+
+            def emit() -> int:
+                if not chunk or len(chunk) < min_turns or chunk[-1][0]["id"] <= covered:
+                    return 0
+                if sum(len(r["content"].strip()) for r, _ in chunk) < min_chars:
+                    return 0
+                first, final = chunk[0][0], chunk[-1][0]
+                body = "\n".join(line for _, line in chunk)
+                result = db.execute(
+                    """INSERT OR IGNORE INTO turn_episodes(
                         scope_key, start_turn_id, end_turn_id, started_at, ended_at,
                         turn_count, content, content_hash, model, dim, vec, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?)
-                    """,
-                    item,
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', 0, NULL, ?)""",
+                    (scope_key, first["id"], final["id"], first["created_at"], final["created_at"],
+                     len(chunk), body, content_sha1(body), now_ts),
                 )
-                if cur_exec.rowcount:
-                    inserted += 1
-        return inserted
+                if result.rowcount and covered and first["id"] == start:
+                    # 新消息只延长了尚未切完的尾段。原来的短前缀已被完整覆盖，保留它会让
+                    # 逐轮补算产生近六倍重复情景，也会让同一件事反复占据召回位。
+                    db.execute(
+                        "DELETE FROM turn_episodes WHERE scope_key=? AND start_turn_id=? AND end_turn_id<?",
+                        (scope_key, start, final["id"]),
+                    )
+                return result.rowcount
+
+            inserted, size = 0, 0
+            for row in cursor:
+                skip = row["exclude_recall"] or row["sender_id"] == "webui_owner" or not safe_detail(row["content"])
+                if skip or (chunk and row["created_at"] - chunk[-1][0]["created_at"] >= topic_gap_sec):
+                    inserted += emit()
+                    chunk.clear()
+                    size = 0
+                if skip:
+                    continue
+                who = "大肥鱼" if row["role"] == "assistant" else (row["sender_label"].strip() or "群友")
+                extra = f" [{row['image_note']}]" if row["image_note"] else ""
+                body = row["content"].strip().replace("\n", " ")
+                line = f"{who}: {body}{extra}"
+                while chunk and (len(chunk) >= max_turns or size + len(line) > max_chars):
+                    inserted += emit()
+                    del chunk[:max(1, len(chunk) - safe_overlap)]
+                    size = sum(len(part) for _, part in chunk)
+                chunk.append((row, line))
+                size += len(line)
+            return inserted + emit()
+
 
     def list_episodes_missing_vector(
         self,
@@ -1934,10 +2820,10 @@ class LiteStore:
         limit: int = 2,
     ) -> list[EpisodeRecord]:
         """严格按 scope_key 召回高相似历史情景切片，并排除近期对话边界防止重复。"""
-        if query_vec is None or not query_vec:
+        if not query_vec or limit <= 0:
             return []
         sql = (
-            "SELECT * FROM turn_episodes "
+            "SELECT id,start_turn_id,end_turn_id,vec FROM turn_episodes "
             "WHERE scope_key = ? AND vec IS NOT NULL AND model = ? AND dim = ?"
         )
         params: list[object] = [scope_key, model, int(dim)]
@@ -1945,36 +2831,28 @@ class LiteStore:
             sql += " AND end_turn_id < ?"
             params.append(int(exclude_after_turn_id))
         with closing(self._connect()) as db:
-            rows = db.execute(sql, params).fetchall()
-        hits: list[EpisodeRecord] = []
-        for r in rows:
-            sim = cosine_dot(query_vec, unpack_vector(r["vec"]))
-            if sim >= min_score:
-                hits.append(
-                    EpisodeRecord(
-                        id=int(r["id"]),
-                        scope_key=str(r["scope_key"]),
-                        start_turn_id=int(r["start_turn_id"]),
-                        end_turn_id=int(r["end_turn_id"]),
-                        started_at=float(r["started_at"]),
-                        ended_at=float(r["ended_at"]),
-                        turn_count=int(r["turn_count"]),
-                        content=str(r["content"]),
-                        score=sim,
-                    )
-                )
-        hits.sort(key=lambda ep: (-ep.score, -ep.end_turn_id))
-        # 若前两段重叠度过高，优先保留彼此不重叠的历史片段
-        picked: list[EpisodeRecord] = []
-        for ep in hits:
-            if any(
-                not (ep.end_turn_id < prev.start_turn_id or ep.start_turn_id > prev.end_turn_id)
-                for prev in picked
-            ):
-                continue
-            picked.append(ep)
-            if len(picked) >= limit:
-                break
+            rows = db.execute(sql, params)
+            # 粗排只保留分数和区间。命中很多相似对话时也不在内存里复制所有历史正文。
+            hits: list[tuple[float, int, int, int]] = []
+            for r in rows:
+                sim = cosine_dot(query_vec, unpack_vector(r["vec"]))
+                if sim >= min_score:
+                    hits.append((sim, r["end_turn_id"], r["start_turn_id"], r["id"]))
+            hits.sort(reverse=True)
+            picked: list[EpisodeRecord] = []
+            for score, end, start, eid in hits:
+                if any(start <= ep.end_turn_id and end >= ep.start_turn_id for ep in picked):
+                    continue
+                row = db.execute(
+                    "SELECT started_at,ended_at,turn_count,content FROM turn_episodes WHERE id=? AND scope_key=?",
+                    (eid, scope_key),
+                ).fetchone()
+                if not row:
+                    continue
+                picked.append(EpisodeRecord(eid, scope_key, start, end, row["started_at"], row["ended_at"],
+                                            row["turn_count"], row["content"], score=score))
+                if len(picked) >= limit:
+                    break
         return picked
 
     def upsert_sticker_vector(
@@ -2262,7 +3140,7 @@ class LiteStore:
             rows = db.execute(
                 """
                 SELECT id, role, sender_id, sender_label, msg_id, reply_to_msg_id,
-                       content, image_note, sticker, created_at
+                       content, image_note, sticker, created_at, exclude_recall
                 FROM turns
                 WHERE scope_key = ? AND id > ?
                 ORDER BY id ASC
@@ -2283,6 +3161,7 @@ class LiteStore:
                     image_note=r["image_note"],
                     sticker=r["sticker"],
                     created_at=r["created_at"],
+                    exclude_recall=bool(r["exclude_recall"]),
                 ),
             )
             for r in rows
@@ -2347,9 +3226,13 @@ class LiteStore:
         merged_content: str,
         *,
         reason: str = "",
+        category: str = "consolidated",
+        subject: str = "",
+        trigger_tags: str = "",
+        importance: int | None = None,
         now: float | None = None,
     ) -> tuple[int, int] | None:
-        """事务内将同作用域非置顶的多条活跃记忆合并为 1 条并保留软归档与撤销日志。"""
+        """事务内将同作用域非置顶的多条活跃记忆合并为 1 条（支持普通归纳与 entity_dossier 实体档案卡）并保留可撤销日志。"""
         clean_text = (merged_content or "").strip()[:240]
         uniq_ids = list(dict.fromkeys(int(mid) for mid in source_ids if isinstance(mid, int) and not isinstance(mid, bool)))
         if not clean_text or len(uniq_ids) < 2:
@@ -2359,7 +3242,7 @@ class LiteStore:
         with closing(self._connect()) as db, db:
             rows = db.execute(
                 f"""
-                SELECT id FROM memories
+                SELECT id, importance, subject, trigger_tags FROM memories
                 WHERE scope_key = ? AND status = 'active' AND pinned = 0 AND id IN ({placeholders})
                 """,
                 (scope_key, *uniq_ids),
@@ -2367,6 +3250,20 @@ class LiteStore:
             valid_ids = sorted(int(r["id"]) for r in rows)
             if len(valid_ids) < 2:
                 return None
+
+            max_imp = max((int(r["importance"] or 5) for r in rows), default=5)
+            eff_imp = max(1, min(10, int(importance))) if importance is not None else max(5, min(8, max_imp))
+            eff_cat = (category or "consolidated").strip()[:32] or "consolidated"
+            eff_subj = (subject or "").strip()[:40]
+            if not eff_subj:
+                subjs = [str(r["subject"] or "").strip() for r in rows if str(r["subject"] or "").strip()]
+                if subjs and len(set(s.casefold() for s in subjs)) == 1:
+                    eff_subj = subjs[0][:40]
+            merged_tags = clean_tags(
+                ",".join(
+                    p for p in [trigger_tags, *(str(r["trigger_tags"] or "") for r in rows)] if p
+                )
+            )
 
             # 先标记旧条目为 superseded 并移出检索索引（避免与唯一活跃内容索引冲突）
             vp = ",".join("?" for _ in valid_ids)
@@ -2376,22 +3273,24 @@ class LiteStore:
             )
             db.execute(f"DELETE FROM memories_fts WHERE memory_id IN ({vp})", valid_ids)
             db.execute(f"DELETE FROM memory_vectors WHERE memory_id IN ({vp})", valid_ids)
+            db.execute(f"DELETE FROM memory_graph_edges WHERE memory_id IN ({vp})", valid_ids)
 
-            toks = _tokenize_zh(clean_text)
+            toks = _tokenize_zh(memory_document(clean_text, merged_tags))
             cur = db.execute(
                 """
                 INSERT INTO memories (
                     scope_key, source, category, content, tokens, status, supersedes_id,
-                    pinned, trigger_tags, created_at, updated_at
-                ) VALUES (?, 'consolidated', 'consolidated', ?, ?, 'active', ?, 0, '', ?, ?)
+                    pinned, tier, importance, subject, trigger_tags, created_at, updated_at
+                ) VALUES (?, 'consolidated', ?, ?, ?, 'active', ?, 0, ?, ?, ?, ?, ?, ?)
                 """,
-                (scope_key, clean_text, toks, valid_ids[0], ts, ts),
+                (scope_key, eff_cat, clean_text, toks, valid_ids[0], TIER_OPUS, eff_imp, eff_subj, merged_tags, ts, ts),
             )
             new_id = int(cur.lastrowid)
             db.execute(
                 "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                 (new_id, scope_key, toks),
             )
+            self._sync_memory_graph_edges(db, new_id, scope_key, clean_text, subject=eff_subj, trigger_tags=merged_tags)
             log_cur = db.execute(
                 """
                 INSERT INTO consolidation_logs (
@@ -2423,6 +3322,7 @@ class LiteStore:
             db.execute("UPDATE memories SET status = 'archived', updated_at = ? WHERE id = ?", (ts, mid))
             db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (mid,))
             db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (mid,))
+            db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (mid,))
             log_cur = db.execute(
                 """
                 INSERT INTO consolidation_logs (
@@ -2489,10 +3389,11 @@ class LiteStore:
                 )
                 db.execute("DELETE FROM memories_fts WHERE memory_id = ?", (new_mid,))
                 db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (new_mid,))
+                db.execute("DELETE FROM memory_graph_edges WHERE memory_id = ?", (new_mid,))
 
             for sid in sids:
                 m_row = db.execute(
-                    "SELECT id, content, trigger_tags FROM memories WHERE id = ? AND scope_key = ?",
+                    "SELECT id, content, subject, trigger_tags FROM memories WHERE id = ? AND scope_key = ?",
                     (sid, scope_key),
                 ).fetchone()
                 if not m_row:
@@ -2507,6 +3408,14 @@ class LiteStore:
                     db.execute(
                         "INSERT INTO memories_fts (memory_id, scope_key, tokens) VALUES (?, ?, ?)",
                         (sid, scope_key, toks),
+                    )
+                    self._sync_memory_graph_edges(
+                        db,
+                        sid,
+                        scope_key,
+                        str(m_row["content"] or ""),
+                        subject=str(m_row["subject"] or ""),
+                        trigger_tags=str(m_row["trigger_tags"] or ""),
                     )
                 except sqlite3.IntegrityError:
                     # 极少数已有完全相同内容处于活跃态时跳过冲突恢复
@@ -2536,6 +3445,10 @@ class LiteStore:
     @staticmethod
     def _row_to_memory(row: sqlite3.Row) -> MemoryRecord:
         keys = row.keys()
+        pinned = bool(row["pinned"]) if "pinned" in keys else False
+        raw_tier = int(row["tier"]) if ("tier" in keys and row["tier"] in (1, 2, 3)) else (TIER_MYTHOS if pinned else TIER_OPUS)
+        if pinned:
+            raw_tier = TIER_MYTHOS
         return MemoryRecord(
             id=int(row["id"]),
             scope_key=row["scope_key"],
@@ -2546,6 +3459,13 @@ class LiteStore:
             supersedes_id=row["supersedes_id"],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
-            pinned=bool(row["pinned"]) if "pinned" in keys else False,
+            pinned=(raw_tier == TIER_MYTHOS),
             trigger_tags=str(row["trigger_tags"] or "") if "trigger_tags" in keys else "",
+            tier=raw_tier,
+            importance=int(row["importance"]) if ("importance" in keys and row["importance"] is not None) else default_importance_for_tier(raw_tier),
+            subject=str(row["subject"] or "") if "subject" in keys else "",
+            recall_count=int(row["recall_count"] or 0) if "recall_count" in keys else 0,
+            last_recalled_at=float(row["last_recalled_at"] or 0.0) if "last_recalled_at" in keys else 0.0,
+            pending_mythos=bool(row["pending_mythos"]) if "pending_mythos" in keys else False,
+            tier_locked=bool(row["tier_locked"]) if "tier_locked" in keys else False,
         )

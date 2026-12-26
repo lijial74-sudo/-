@@ -1,9 +1,12 @@
-"""时空自知提示词构造：基于准确时区计算机器人（美国俄勒冈州）与群友（中国）的当前时间及时差。"""
+"""时空自知提示词构造：基于准确时区计算机器人所在驻地与群友/主人的当前时间及时差。"""
 
 from __future__ import annotations
 
 import datetime
+from typing import Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .special_days import SpecialDayRecord, format_lunar_date, resolve_today_special_days
 
 
 _WEEKDAYS: tuple[str, ...] = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -61,8 +64,12 @@ def get_spacetime_snapshot(
     user_location: str,
     user_tz: str,
     now_utc: datetime.datetime | None = None,
+    custom_special_days: Sequence[SpecialDayRecord] = (),
+    scope_key: str = "",
+    greeted_today: bool = False,
+    assistant_turns_today: int = 0,
 ) -> dict:
-    """返回结构化双地时空快照（供 WebUI 控制台展示与提示词生成复用）。"""
+    """返回结构化双地时空快照（含今日年月日、农历与特殊节日/生日状态）。"""
     if now_utc is None:
         base_utc = datetime.datetime.now(datetime.timezone.utc)
     elif now_utc.tzinfo is None:
@@ -88,12 +95,41 @@ def get_spacetime_snapshot(
     user_offset_str = _format_utc_offset(user_dt)
     bot_clock = _fmt_clock(bot_dt)
     user_clock = _fmt_clock(user_dt)
+
+    user_date = user_dt.date()
+    user_date_str = user_date.isoformat()
+    user_date_cn = f"{user_date.year}年{user_date.month}月{user_date.day}日"
+    user_weekday = _WEEKDAYS[user_date.weekday()]
+    user_lunar = format_lunar_date(user_date)
+    today_special = resolve_today_special_days(user_date, custom_special_days, scope_key=scope_key)
+    lunar_part = f" · {user_lunar}" if user_lunar else ""
+
+    if today_special:
+        day_labels = "、".join(
+            f"{sd.name}" + (f"（{sd.greeting_hint}）" if sd.greeting_hint else "")
+            for sd in today_special
+        )
+        if not greeted_today and assistant_turns_today < 4:
+            special_note = (
+                f"今日日期与特别日子：今天是 {user_date_cn}（{user_weekday}{lunar_part}），今天是【{day_labels}】。"
+                "当前会话今天还未送过节日/生日祝福；你可以在这次或今天开头几轮对话的合适时机，"
+                "用大肥鱼自己的自然口吻顺带送上祝福（不必强行塞在第一句，聊顺了带一句即可；送过一次就够了，不要重复刷屏）。"
+            )
+        else:
+            special_note = (
+                f"今日日期与特别日子：今天是 {user_date_cn}（{user_weekday}{lunar_part}），今天是【{day_labels}】"
+                "（今天无需再主动重复送祝福，保持自然聊天即可，除非对方主动聊起节日或纪念日）。"
+            )
+    else:
+        special_note = f"今日日期：今天是 {user_date_cn}（{user_weekday}{lunar_part}）。"
+
     note = (
         f"时空自知：你（大肥鱼）运行在{bot_location}，当地时间 {bot_clock}（{bot_offset_str}）；"
         f"群友/主人都在{user_location}，当前{user_time_label} {user_clock}（{user_offset_str}）。"
         f"两地相差 {diff_str} 小时。群友说的“今天/明天/早上/晚上/几点”一律按{user_time_label}理解，"
         f"问候和时间相关回答也以{user_time_label}为准，但绝不覆盖长期记忆或核心画像中记录的对方个人习惯与安排；"
         "只有被问到你在哪、你那边几点时才提自己的当地时间，平时不要主动报时报地点。"
+        f"\n{special_note}"
     )
     return {
         "bot_location": bot_location,
@@ -105,6 +141,10 @@ def get_spacetime_snapshot(
         "user_time": user_clock,
         "user_offset": user_offset_str,
         "user_time_label": user_time_label,
+        "user_date": user_date_str,
+        "user_date_cn": user_date_cn,
+        "user_lunar": user_lunar,
+        "today_special_days": [sd.to_dict() for sd in today_special],
         "diff_hours": diff_str,
         "server_utc_iso": base_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "note": note,
@@ -118,8 +158,12 @@ def build_spacetime_note(
     user_location: str,
     user_tz: str,
     now_utc: datetime.datetime | None = None,
+    custom_special_days: Sequence[SpecialDayRecord] = (),
+    scope_key: str = "",
+    greeted_today: bool = False,
+    assistant_turns_today: int = 0,
 ) -> str:
-    """生成单轮时空自知文案，让机器人同时知晓服务器所在地时间与群友所在北京时间。"""
+    """生成单轮时空与今日节日/纪念日自知文案。"""
     return str(
         get_spacetime_snapshot(
             bot_location=bot_location,
@@ -127,5 +171,42 @@ def build_spacetime_note(
             user_location=user_location,
             user_tz=user_tz,
             now_utc=now_utc,
+            custom_special_days=custom_special_days,
+            scope_key=scope_key,
+            greeted_today=greeted_today,
+            assistant_turns_today=assistant_turns_today,
         )["note"]
     )
+
+
+def build_compact_spacetime_note(
+    *,
+    bot_location: str,
+    bot_tz: str,
+    user_location: str,
+    user_tz: str,
+    now_utc: datetime.datetime | None = None,
+    custom_special_days: Sequence[SpecialDayRecord] = (),
+    scope_key: str = "",
+    greeted_today: bool = False,
+    assistant_turns_today: int = 0,
+) -> str:
+    """生成热窗增量轮次使用的极简 1 行时空时钟（避免每轮重贴完整时空规则说明）。"""
+    snap = get_spacetime_snapshot(
+        bot_location=bot_location,
+        bot_tz=bot_tz,
+        user_location=user_location,
+        user_tz=user_tz,
+        now_utc=now_utc,
+        custom_special_days=custom_special_days,
+        scope_key=scope_key,
+        greeted_today=greeted_today,
+        assistant_turns_today=assistant_turns_today,
+    )
+    line = f"时间：{snap['user_time_label']} {snap['user_time']} | 驻地 {snap['bot_time']}"
+    specials = snap.get("today_special_days") or []
+    if specials and not greeted_today and assistant_turns_today < 4:
+        names = "、".join(str(sd.get("name") or "") for sd in specials if sd.get("name"))
+        if names:
+            line += f" | 今日特别日子【{names}】（未送祝福，合适时顺口祝福一次）"
+    return line

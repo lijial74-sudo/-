@@ -1,0 +1,13 @@
+{
+  "plugin_id": "steam",
+  "display_name": "Steam 游戏状态与商店",
+  "version": "1.0.2",
+  "entry": "plugin.py",
+  "class_name": "SteamIntegration",
+  "region": "global",
+  "category": "media",
+  "auth_mode": "api_key",
+  "min_core_version": "0.19.0",
+  "author": "dafeiyu-lite",
+  "description": "免 Key 即可查询 Steam 游戏价格、折扣、全球实时在线人数、发游戏封面图并自动预解析商店链接；配置免费 Steam Web API Key 与 SteamID（支持 17 位 ID、自定义主页名或主页链接）后，可实时感知正在玩的游戏、近两周游玩时长、游戏库总览与单款游戏成就进度。"
+}

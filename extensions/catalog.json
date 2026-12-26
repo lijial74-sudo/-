@@ -1,0 +1,159 @@
+{
+  "schema_version": 1,
+  "repo": "Zuo-yan/dafeiyu-lite",
+  "base_raw_url": "https://raw.githubusercontent.com/Zuo-yan/dafeiyu-lite/main/extensions",
+  "plugins": [
+    {
+      "plugin_id": "weather",
+      "display_name": "实时天气与空气质量",
+      "version": "1.4.0",
+      "region": "cn",
+      "category": "companion",
+      "auth_mode": "none",
+      "status": "available",
+      "summary": "自动跟随「认知与印象」中填写的主人住址或精准坐标，实时感知主人与大肥鱼双地气温、体感温度、今日高低温、降雨概率与空气质量（AQI），天冷下雨或雾霾时在聊天中自然提醒穿衣带伞；也支持全球四级行政区划手动指定或随时查询任意城市。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "67953cdc031579d9230e6b53aec2ad8e51699a0bf08556b848d7f89984881e78",
+          "size": 641
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "f4b6d7dd8a29b8a7e67e4720cc72a750d8abd456dd37534342f703917577023e",
+          "size": 31374
+        },
+        {
+          "path": "regions_data.json",
+          "sha256": "2ec29768c2de599bca4cc769505992c4252663ba4bb710987b8adac7ca8e3aab",
+          "size": 222243
+        },
+        {
+          "path": "ATTRIBUTION.md",
+          "sha256": "abb6ecc482d238cdbaa8fcb568d1926d249d54351b7cb4963383a57f7b6011d5",
+          "size": 922
+        }
+      ]
+    },
+    {
+      "plugin_id": "wiki_moegirl",
+      "display_name": "萌娘百科 & 维基百科",
+      "version": "1.0.1",
+      "region": "cn",
+      "category": "knowledge",
+      "auth_mode": "none",
+      "status": "available",
+      "summary": "聊天中随时查阅二次元角色、动画、游戏、网络热梗与通用百科词条摘要；萌娘百科与中文维基双源互补，问到不熟的梗或科普时直接讲清楚，想看角色/词条配图也能直接发进聊天。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "f4b2554cd57b0715f3c8eedd296f46d31e8b971766f1ca1c34949706949599df",
+          "size": 561
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "78a58536803deaade754e9619b58b93f9675414042e5a63500600f81d33b2ab1",
+          "size": 23311
+        }
+      ]
+    },
+    {
+      "plugin_id": "bilibili",
+      "display_name": "Bilibili（B站）",
+      "version": "1.0.2",
+      "region": "cn",
+      "category": "media",
+      "auth_mode": "qr_cookie",
+      "status": "available",
+      "summary": "聊天发来 B站链接、b23.tv 短链或 BV/av 号时，自动读懂视频标题、UP主、播放三连和简介陪你一起吐槽，也能查全站热门或发视频封面；扫码绑定后还能感知最近观看并遥控点赞、加稍后再看。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "0563fa68c51157b11c890cbcefb9ef2d299e3402b46290df6a0e06fc9d639a15",
+          "size": 608
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "9a77bd66113a5387bc7dfb4528a08d8d95a65a9d79a319866281756287c4909d",
+          "size": 37267
+        }
+      ]
+    },
+    {
+      "plugin_id": "steam",
+      "display_name": "Steam 游戏状态与商店",
+      "version": "1.0.2",
+      "region": "global",
+      "category": "media",
+      "auth_mode": "api_key",
+      "status": "available",
+      "summary": "免 Key 即可查询 Steam 游戏价格、折扣、全球实时在线人数、发游戏封面图并自动预解析商店链接；配置免费 Steam Web API Key 与 SteamID（支持自定义主页名）后，可实时感知正在玩的游戏、近两周游玩时长、游戏库总览与单款游戏成就进度。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "218a22a0715b4744d9acfb27d9c4c3b7430261a4aab3cdbb03ecdb4a598b3504",
+          "size": 650
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "b96f3019c3b817695e9272081086a0cbd368c2d45efdceb3b65a92cc9a6f655c",
+          "size": 48737
+        }
+      ]
+    },
+    {
+      "plugin_id": "spotify",
+      "display_name": "Spotify",
+      "version": "1.0.0",
+      "region": "global",
+      "category": "media",
+      "auth_mode": "oauth2",
+      "status": "available",
+      "summary": "连接 Spotify，感知当前播放、查询最近与常听歌曲，主人可遥控播放、收藏或加入歌单。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "492e1ac69998c4a83c78481eb04acdb1ea0b6591716c5468eff6df5b9b9de227",
+          "size": 714
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "33e75326386cda48dbc4849cb9a65462a6613aca5616b048131d2eba38a998be",
+          "size": 13961
+        }
+      ]
+    },
+    {
+      "plugin_id": "repo_auto_updater",
+      "display_name": "GitHub 仓库自动同步与部署",
+      "version": "1.0.0",
+      "region": "global",
+      "category": "productivity",
+      "auth_mode": "none",
+      "status": "available",
+      "summary": "绑定当前 dafeiyu-lite 的 GitHub 开源仓库，定时检测新提交；有更新时在隔离暂存区执行三路合并，遇代码冲突自动调用模型智能融合双方功能，通过语法、DOM/CSP 与单元测试门禁后自动备份热部署并由看门狗重启自检（启动异常自动回滚）。",
+      "files": [
+        {
+          "path": "plugin.json",
+          "sha256": "0a61845669598fba86b421f58b1eb1c8253cbe0f2e2b1e6b878a41c66c48e181",
+          "size": 594
+        },
+        {
+          "path": "plugin.py",
+          "sha256": "b041cd871a9aca2a32514ed7be0f2ba24b9b8167c793c1bc1aca00c78b98a0fa",
+          "size": 18767
+        }
+      ]
+    },
+    {
+      "plugin_id": "discord",
+      "display_name": "Discord",
+      "version": "0.1.0",
+      "region": "global",
+      "category": "social",
+      "auth_mode": "api_key",
+      "status": "planned",
+      "summary": "向指定 Discord 频道转发或发送消息、查看在线状态，为后续跨平台同步预留能力。"
+    }
+  ]
+}

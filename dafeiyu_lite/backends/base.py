@@ -40,6 +40,7 @@ class ReplyResult:
     usage: dict = field(default_factory=dict)
     web_search_queries: tuple[str, ...] = ()
     reply_bubbles: tuple[str, ...] = ()
+    integration_op: dict | None = None
 
 
 class LLMBackend(ABC):
@@ -105,10 +106,17 @@ class LLMBackend(ABC):
         memory_ids: Iterable[int] = (),
         episode_ids: Iterable[int] = (),
         has_images: bool = False,
+        life_hash: str = "",
+        stickers_sig: str = "",
+        spacetime_date: str = "",
     ) -> None:
-        """记录本轮已成功注入热窗口的记忆/情景 ID，供后续增量去重。"""
+        """记录本轮已成功注入热窗口的记忆/情景 ID 与增量状态指纹，供后续去重。"""
         return None
 
     def get_session_injected_ids(self, scope_key: str) -> tuple[set[int], set[int]]:
         """返回指定作用域当前热窗口已注入过的 (memory_ids, episode_ids)。"""
         return set(), set()
+
+    def get_session_delta_state(self, scope_key: str) -> dict[str, str]:
+        """返回指定作用域当前热窗口最近一次注入的状态指纹（life_hash/stickers_sig/spacetime_date）。"""
+        return {}

@@ -1,0 +1,11 @@
+{
+  "plugin_id": "repo_auto_updater",
+  "display_name": "GitHub 仓库自动同步与部署",
+  "version": "1.0.0",
+  "entry": "plugin.py",
+  "class_name": "RepoAutoUpdaterIntegration",
+  "region": "global",
+  "category": "productivity",
+  "auth_mode": "none",
+  "summary": "绑定当前 dafeiyu-lite 的 GitHub 开源仓库，定时检测新提交；有更新时在隔离暂存区执行三路合并，遇代码冲突自动调用模型智能融合双方功能，通过语法、DOM/CSP 与单元测试门禁后自动备份热部署并由看门狗重启自检（启动异常自动回滚）。"
+}

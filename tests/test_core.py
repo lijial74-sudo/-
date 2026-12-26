@@ -7,9 +7,11 @@ import datetime
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
@@ -30,8 +32,8 @@ from dafeiyu_lite.spacetime import build_spacetime_note, get_spacetime_snapshot,
 from dafeiyu_lite.sticker_seed import seed_stickers_from_manifest  # noqa: E402
 from dafeiyu_lite.storage import LiteStore  # noqa: E402
 from dafeiyu_lite.webui import WebUIServer  # noqa: E402
-from scripts.import_legacy_memories import DEFAULT_GROUP_JSON, DEFAULT_PRIVATE_JSON, import_all  # noqa: E402
-from scripts.import_legacy_stickers import DEFAULT_BACKUP_ROOT, import_exclusive_stickers  # noqa: E402
+from scripts.import_legacy_memories import import_all  # noqa: E402
+from scripts.import_legacy_stickers import ALIAS_MAP, import_exclusive_stickers  # noqa: E402
 
 
 class CoreTests(unittest.TestCase):
@@ -97,8 +99,8 @@ class CoreTests(unittest.TestCase):
                 "gemini-4-neon-low",
                 "gemini-4-neon-high",
                 "gemini-4-carbon-low",
-                "claude-sonnet-5-5-low",
                 "claude-opus-5-5-high",
+                "claude-sonnet-5-5-low",
             ],
         )
 
@@ -139,19 +141,19 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(ref.content, "确实离谱")
             self.assertIsNone(store2.lookup_ref("group:g1", "p1"))
 
-    @unittest.skipUnless(
-        DEFAULT_GROUP_JSON.is_file() and DEFAULT_PRIVATE_JSON.is_file(),
-        "需要本机遗留数据",
-    )
     def test_fts_recall_update_and_legacy_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             store = LiteStore(Path(tmp) / "mem.sqlite3")
-            g_added, p_added = import_all(store)
+            group = Path(tmp) / "group.json"
+            private = Path(tmp) / "private.json"
+            group.write_text(json.dumps(["拓品 DX5 II 耳机"] + [f"群活动第{i}期" for i in range(49)]), encoding="utf-8")
+            private.write_text(json.dumps([["note", "洗车店预约"]] + [f"个人计划{i}" for i in range(9)]), encoding="utf-8")
+            g_added, p_added = import_all(store, group_json=group, private_json=private)
             self.assertGreaterEqual(g_added, 50)
             self.assertGreaterEqual(p_added, 10)
 
             # 幂等重复导入应返回 0 新增
-            g_dup, p_dup = import_all(store)
+            g_dup, p_dup = import_all(store, group_json=group, private_json=private)
             self.assertEqual((g_dup, p_dup), (0, 0))
 
             # 群聊检索耳机相关记忆，绝不包含私聊秘密
@@ -392,16 +394,25 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(limiter.try_acquire(now=3.0))
         self.assertTrue(limiter.try_acquire(now=3602.0))
 
-    @unittest.skipUnless(
-        (DEFAULT_BACKUP_ROOT / "data" / "MaiBot.db").is_file(),
-        "需要本机遗留数据",
-    )
     def test_exclusive_stickers_import_fts_and_cooldown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             store = LiteStore(tmp_path / "stk.sqlite3")
             stk_dir = tmp_path / "stickers"
-            imported = import_exclusive_stickers(store, stickers_dir=stk_dir)
+            data = tmp_path / "data"
+            data.mkdir()
+            with sqlite3.connect(data / "MaiBot.db") as db:
+                db.execute("""CREATE TABLE images(id INTEGER PRIMARY KEY, description TEXT,
+                    full_path TEXT, query_count INTEGER, image_type TEXT, is_registered INTEGER,
+                    is_banned INTEGER, no_file_flag INTEGER)""")
+                for sid, alias in ALIAS_MAP.items():
+                    image = data / f"{sid}.png"
+                    image.write_bytes(b"fixture")
+                    scene = {"肥鱼讨饭": "饿了讨饭求投喂", "肥鱼吐槽": "太离谱了"}.get(alias, alias)
+                    db.execute("INSERT INTO images VALUES (?, ?, ?, 0, 'EMOJI', 1, 0, 0)",
+                               (sid, f"大肥鱼专属 标签：{alias}；场景：{scene}", f"data/{image.name}"))
+                db.execute("INSERT INTO images VALUES (1, '大肥鱼专属', 'data/338.png', 0, 'EMOJI', 1, 1, 0)")
+            imported = import_exclusive_stickers(store, stickers_dir=stk_dir, backup_root=tmp_path)
             self.assertEqual(imported, 26)
             self.assertEqual(len(store.list_stickers(only_enabled=True)), 26)
 
@@ -981,7 +992,10 @@ class CoreTests(unittest.TestCase):
         asyncio.run(_run())
 
     def test_spacetime_note_bot_oregon_and_user_beijing(self) -> None:
-        cfg = AppConfig()
+        cfg = AppConfig(
+            bot_location_label="美国俄勒冈州 The Dalles（测试机房）",
+            bot_timezone="America/Los_Angeles",
+        )
         # 1) 冬令时基准用例：2026-12-12 02:40 UTC -> 俄勒冈 2026-12-11 周五 18:40 (UTC-8) / 北京 2026-12-12 周六 10:40 (UTC+8)
         now_winter = datetime.datetime(2026, 12, 12, 2, 40, tzinfo=datetime.timezone.utc)
         winter_note = build_spacetime_note(
@@ -1275,7 +1289,7 @@ class CoreTests(unittest.TestCase):
                 allow_memory_write=True,
             )
             self.assertIn("记忆仅限本私聊独立存储", priv_bundle.prompt_text)
-            self.assertIn("主动学习与记忆纠错规则", priv_bundle.prompt_text)
+            self.assertIn("主动学习、三级记忆分级与纠错规则", priv_bundle.prompt_text)
 
     def test_webui_memories_source_filter_and_counts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1383,8 +1397,8 @@ class CoreTests(unittest.TestCase):
                 available_stickers=(),
                 allow_memory_write=True,
             )
-            self.assertIn("核心常驻记忆", bundle.prompt_text)
-            self.assertIn("（无命中相关记忆）", bundle.prompt_text)
+            self.assertIn("Mythos 核心常驻档案", bundle.prompt_text)
+            self.assertIn("（无命中相关长期记忆）", bundle.prompt_text)
             sp_note = build_spacetime_note(
                 bot_location="美国",
                 bot_tz="America/Los_Angeles",
@@ -2083,13 +2097,24 @@ class CoreTests(unittest.TestCase):
 
                 # 2) WebUI API 保存 Vertex AI Express Key，绝不写入 settings.json，也不回显明文
                 async def _run() -> None:
-                    ui = WebUIServer(hub)
+                    from dafeiyu_lite.web_auth import ConsoleAuth
+                    with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": ""}):
+                        auth = ConsoleAuth()
+                    auth.credential = tuple(os.urandom(32) for _ in range(3))
+                    with patch("dafeiyu_lite.webui.ConsoleAuth", return_value=auth):
+                        ui = WebUIServer(hub)
                     async with TestClient(TestServer(ui.app)) as client:
                         res_cl = await client.get("/api/changelog")
                         self.assertEqual(res_cl.status, 200)
                         d_cl = await res_cl.json()
                         self.assertTrue(len(d_cl.get("releases") or []) >= 5)
                         self.assertEqual(d_cl["releases"][0]["version"], __version__)
+                        public_cl = await client.get("/_login/assets/changelog.json",
+                                                     headers={"X-Dafeiyu-Public": "1"})
+                        self.assertEqual(public_cl.status, 200)
+                        self.assertEqual(await public_cl.json(), d_cl)
+                        self.assertEqual(d_cl["current_version"], __version__)
+                        self.assertIn("0.5.4", {r["version"] for r in d_cl["releases"]})
 
                         res_save_vx = await client.post(
                             "/api/gemini-credentials",
@@ -2901,6 +2926,2166 @@ class CoreTests(unittest.TestCase):
                 self.assertEqual(processed, [("看看这张图", ("https://a.qpic.cn/z.jpg",))])
 
             asyncio.run(_run_bot())
+
+    def test_special_days_lunar_calendar_learning_and_passive_greeting(self) -> None:
+        from dafeiyu_lite.special_days import (
+            extract_special_days_from_text,
+            format_lunar_date,
+            get_builtin_special_days,
+            reply_mentions_special_day_greeting,
+            resolve_today_special_days,
+        )
+
+        # 1) 公历与农历历法精度（含闰六月 2025 年、2026 年圣诞/除夕/春节/中秋与 2027 春节）
+        for d, expect in (
+            (datetime.date(2025, 1, 28), "除夕"),
+            (datetime.date(2025, 1, 29), "春节"),
+            (datetime.date(2025, 8, 29), "七夕节"),
+            (datetime.date(2025, 10, 6), "中秋节"),
+            (datetime.date(2026, 2, 16), "除夕"),
+            (datetime.date(2026, 2, 17), "春节"),
+            (datetime.date(2026, 9, 25), "中秋节"),
+            (datetime.date(2026, 12, 25), "圣诞节"),
+            (datetime.date(2027, 2, 6), "春节"),
+        ):
+            names = [item.name for item in get_builtin_special_days(d)]
+            self.assertIn(expect, names, f"{d} expected {expect}, got {names}")
+        self.assertEqual(format_lunar_date(datetime.date(2026, 12, 25)), "农历十一月十七")
+
+        # 2) 从记忆文本保守提取阳历/农历生日与纪念日，普通日期绝不误提
+        s1 = extract_special_days_from_text("主人的生日是阳历5月20日")
+        self.assertEqual(len(s1), 1)
+        self.assertEqual((s1[0]["name"], s1[0]["calendar"], s1[0]["month"], s1[0]["day"]), ("主人生日", "solar", 5, 20))
+        s2 = extract_special_days_from_text("佐言的农历生日是阴历八月十五")
+        self.assertEqual(len(s2), 1)
+        self.assertEqual((s2[0]["name"], s2[0]["calendar"], s2[0]["month"], s2[0]["day"]), ("佐言生日", "lunar", 8, 15))
+        self.assertEqual(extract_special_days_from_text("12月20号买了耳机，v0.12.1 很稳"), [])
+
+        # 3) 时空提示词未祝贺 vs 已祝贺状态切换 + 祝福检测
+        xmas_utc = datetime.datetime(2026, 12, 25, 4, 0, tzinfo=datetime.timezone.utc)  # 北京 12:00
+        note_before = build_spacetime_note(
+            bot_location="俄勒冈", bot_tz="America/Los_Angeles",
+            user_location="中国", user_tz="Asia/Shanghai",
+            now_utc=xmas_utc, greeted_today=False, assistant_turns_today=0,
+        )
+        self.assertIn("2026年12月25日", note_before)
+        self.assertIn("圣诞节", note_before)
+        self.assertIn("还未送过节日/生日祝福", note_before)
+        note_after = build_spacetime_note(
+            bot_location="俄勒冈", bot_tz="America/Los_Angeles",
+            user_location="中国", user_tz="Asia/Shanghai",
+            now_utc=xmas_utc, greeted_today=True, assistant_turns_today=1,
+        )
+        self.assertIn("无需再主动重复送祝福", note_after)
+        xmas_days = resolve_today_special_days(datetime.date(2026, 12, 25))
+        self.assertTrue(reply_mentions_special_day_greeting("哈哈对呀，顺便祝老大圣诞快乐嗷！", xmas_days))
+        self.assertFalse(reply_mentions_special_day_greeting("好的，我帮你查一下显卡参数", xmas_days))
+
+        # 4) WebUI /api/special-days 增删改与记忆扫描学习
+        async def _run_webui() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(runtime_dir=rt, db_path=rt / "sd.sqlite3", settings_path=rt / "settings.json")
+                hub = RuntimeHub(cfg, load_persisted=False)
+                hub.store.add_memory("private:owner", "主人的生日是阳历12月25日", source="learned")
+
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    r_sync = await client.post("/api/special-days/sync-memories")
+                    self.assertEqual(r_sync.status, 200)
+                    d_sync = await r_sync.json()
+                    self.assertEqual(d_sync["added"], 1)
+                    self.assertTrue(any(x["name"] == "主人生日" and x["source"] == "learned" for x in d_sync["snapshot"]["custom_days"]))
+
+                    r_add = await client.post(
+                        "/api/special-days",
+                        json={"name": "大肥鱼纪念日", "calendar": "solar", "month": 12, "day": 6, "greeting_hint": "周年快乐"},
+                    )
+                    self.assertEqual(r_add.status, 200)
+                    sd_id = (await r_add.json())["id"]
+
+                    r_del = await client.delete(f"/api/special-days/{sd_id}")
+                    self.assertEqual(r_del.status, 200)
+                    self.assertTrue((await r_del.json())["ok"])
+
+                    r_gr = await client.post(
+                        "/api/guardrails",
+                        json={"proactive_festival_enabled": False, "proactive_festival_hour": 10},
+                    )
+                    self.assertEqual(r_gr.status, 200)
+                    g = (await r_gr.json())["guardrails"]
+                    self.assertFalse(g["proactive_festival_enabled"])
+                    self.assertEqual(g["proactive_festival_hour"], 10)
+
+        asyncio.run(_run_webui())
+
+    @patch.dict(os.environ, {"QQ_PROACTIVE_AUTHORIZED": "true"})
+    def test_proactive_festival_greeting_delivery_and_passive_fallback(self) -> None:
+        from dafeiyu_lite.bot import DafeiyuLiteClient
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(runtime_dir=rt, db_path=rt / "pro.sqlite3", settings_path=rt / "settings.json")
+                cfg.proactive_festival_enabled = True
+                cfg.proactive_festival_hour = 9
+                cfg.strict_tos_mode = False
+                hub = RuntimeHub(cfg, load_persisted=False)
+                hub.qq_ready = True
+
+                class _GreetBackend(LLMBackend):
+                    backend_name = "agy_acp"
+
+                    async def start(self) -> None:
+                        return None
+
+                    async def close(self) -> None:
+                        return None
+
+                    async def check_quota(self, *, force: bool = False):
+                        return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                    async def reset_scope(self, scope_key: str) -> None:
+                        return None
+
+                    async def generate(self, req: ReplyRequest) -> ReplyResult:
+                        return ReplyResult("圣诞快乐！", "", {"action": "none"}, 10.0, "agy_acp", "m", "{}")
+
+                    async def complete_text(self, *, scope_key: str, prompt_text: str, schema=None, model_override="", timeout_sec=None, reset_scope=False):
+                        return ("老大圣诞快乐呀！本鱼提前把圣诞袜挂好啦~", "m", 12.0, {})
+
+                hub.backend = _GreetBackend()
+
+                class _FakeAPI:
+                    def __init__(self) -> None:
+                        self.c2c_sent: list[str] = []
+                        self.group_attempts = 0
+
+                    async def post_c2c_message(self, *, openid: str, msg_type: int = 0, content: str = ""):
+                        self.c2c_sent.append(content)
+                        return {"id": "pro-msg-1", "timestamp": "2026-12-25T12:00:00+08:00"}
+
+                    async def post_group_message(self, *, group_openid: str, msg_type: int = 0, content: str = ""):
+                        self.group_attempts += 1
+                        raise RuntimeError("304023 proactive message forbidden")
+
+                client = object.__new__(DafeiyuLiteClient)
+                client.hub = hub
+                client.api = _FakeAPI()
+                client.owner_private_openid = "OWNER_PRIV"
+                client.owner_group_openid = "OWNER_GRP"
+                client.allowed_group_openid = "GRP_1"
+                client.group_name = "测试群"
+
+                xmas_noon = datetime.datetime(2026, 12, 25, 4, 0, tzinfo=datetime.timezone.utc)  # 北京 12:00
+                res1 = await client._check_and_send_proactive_festivals(now_utc=xmas_noon)
+                self.assertEqual(len(res1), 2)
+                # 私聊主动送达：已标记 greeted、写入 assistant 轮次
+                self.assertEqual(res1[0]["status"], "ok")
+                self.assertEqual(len(client.api.c2c_sent), 1)
+                self.assertEqual(hub.store.get_kv("festival_greet:private:OWNER_PRIV:2026-12-25"), "1")
+                self.assertEqual(len(hub.store.recent_turns("private:OWNER_PRIV", limit=5)), 1)
+
+                # 群聊无主动权限：记录降级被动，绝不标记 greeted，也不写入假轮次
+                self.assertEqual(res1[1]["status"], "fallback_passive")
+                self.assertIsNone(hub.store.get_kv("festival_greet:group:GRP_1:2026-12-25"))
+                self.assertTrue(
+                    (hub.store.get_kv("festival_proactive_attempt:group:GRP_1:2026-12-25") or "").startswith("fallback_passive:")
+                )
+                self.assertEqual(len(hub.store.recent_turns("group:GRP_1", limit=5)), 0)
+
+                # 同一天再次轮询：私聊和群聊均不再重复发送或死循环重试
+                res2 = await client._check_and_send_proactive_festivals(now_utc=xmas_noon)
+                self.assertEqual(res2, [])
+                self.assertEqual(len(client.api.c2c_sent), 1)
+                self.assertEqual(client.api.group_attempts, 1)
+
+        asyncio.run(_run())
+
+    def test_three_tier_memory_mythos_opus_sonnet_scoring_promotion_and_classify(self) -> None:
+        import time
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.storage import TIER_MYTHOS, TIER_OPUS, TIER_SONNET
+        from dafeiyu_lite.webui import WebUIServer
+
+        # 1. CSS 级联回归断言：确保宽屏历史弹窗规则位于 .modal-box 之后不被覆盖
+        css_text = (
+            Path(__file__).resolve().parents[1] / "dafeiyu_lite" / "web_assets" / "styles.css"
+        ).read_text(encoding="utf-8")
+        pos_base = css_text.find("\n.modal-box {")
+        pos_hist = css_text.find("\n.modal-box.history-modal-box {")
+        self.assertGreater(pos_base, 0)
+        self.assertGreater(pos_hist, pos_base)
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                rt = Path(tmp) / "rt"
+                cfg = AppConfig(runtime_dir=rt, db_path=rt / "tiers.sqlite3", settings_path=rt / "settings.json")
+                hub = RuntimeHub(cfg, load_persisted=False)
+                scope = "group:tier_test"
+
+                # 手动写入三级记忆
+                m_mythos = hub.store.add_memory(scope, "佐言上夜班、白天睡觉晚上活跃", source="manual", tier="mythos", importance=10, subject="佐言")
+                m_opus = hub.store.add_memory(scope, "佐言常用 RTX 显卡在本地调试开源模型", source="learned", tier="opus", importance=6, subject="佐言")
+                m_other = hub.store.add_memory(scope, "阿明也喜欢用显卡在本地调试开源模型", source="learned", tier="opus", importance=6, subject="阿明")
+                old_ts = time.time() - 50 * 86400
+                m_sonnet_old = hub.store.add_memory(scope, "昨晚在楼下买了一碗加蛋炒粉很好吃", source="learned", tier="sonnet", importance=2, subject="佐言", now=old_ts)
+                m_sonnet_fresh = hub.store.add_memory(scope, "今天早上喝了冰美式说有点苦", source="learned", tier="sonnet", importance=2, subject="佐言")
+                self.assertTrue(all(x is not None for x in (m_mythos, m_opus, m_other, m_sonnet_old, m_sonnet_fresh)))
+
+                # 全自动直通：Mythos 未满 12 槽直接落位生效（tier=Mythos, pinned=True, pending_mythos=False）
+                bday_id = hub.store.apply_memory_op(
+                    scope,
+                    {
+                        "action": "add",
+                        "target_id": None,
+                        "content": "佐言阳历生日是8月12日",
+                        "tier": "mythos",
+                        "importance": 9,
+                        "subject": "佐言",
+                    },
+                )
+                self.assertIsNotNone(bday_id)
+                bday_rec = next(m for m in hub.store.list_memories(scope) if m.id == bday_id)
+                self.assertEqual(bday_rec.tier, TIER_MYTHOS)
+                self.assertTrue(bday_rec.pinned)
+                self.assertFalse(bday_rec.pending_mythos)
+                self.assertGreaterEqual(bday_rec.importance, 9)
+
+                # 验证三段提示词分组（Mythos / Opus / Sonnet）
+                all_mems = hub.store.list_memories(scope)
+                mythos_items = [m for m in all_mems if m.tier == TIER_MYTHOS]
+                opus_items = [m for m in all_mems if m.tier == TIER_OPUS]
+                sonnet_items = [m for m in all_mems if m.tier == TIER_SONNET]
+                bundle = build_turn_prompt(
+                    persona_text="大肥鱼人设",
+                    schema={},
+                    pinned_memories=mythos_items,
+                    recalled_memories=opus_items + sonnet_items,
+                    recent_turns=[],
+                    available_stickers=(),
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_label="佐言",
+                    is_owner=True,
+                    current_text="最近显卡怎么样",
+                    image_status="none",
+                    allow_memory_write=True,
+                    quoted_ref=None,
+                    quoted_raw_text="",
+                )
+                self.assertIn("Mythos 核心常驻档案", bundle.prompt_text)
+                self.assertIn("Opus 长期记忆", bundle.prompt_text)
+                self.assertIn("Sonnet 日常小细节", bundle.prompt_text)
+
+                # 验证群聊主语加权（同向量分下，“佐言”发言优先排主语=佐言的记忆）
+                import array
+                vec = array.array("f", [1.0, 0.0, 0.0, 0.0])
+                for mid_i, txt_i in ((m_opus, "佐言常用 RTX 显卡在本地调试开源模型"), (m_other, "阿明也喜欢用显卡在本地调试开源模型")):
+                    hub.store.upsert_memory_vector(mid_i, model="m", dim=4, content_hash=f"h{mid_i}", vec=vec)
+                ranked, _scores = hub.store.hybrid_search_memories(
+                    scope,
+                    "显卡调试",
+                    vec,
+                    model="m",
+                    dim=4,
+                    limit=5,
+                    min_vec_score=0.1,
+                    sender_label="佐言",
+                    is_owner=True,
+                )
+                self.assertGreaterEqual(len(ranked), 2)
+                self.assertEqual(ranked[0].id, m_opus)
+
+                # 验证 Sonnet 同天连发 3 次不误晋升，跨天（≥18h）再次被回忆时自动晋升 Opus
+                t0 = time.time() - 72 * 3600
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0), [])
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 3600), [])
+                self.assertEqual(hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 7200), [])
+                # 同天虽已满 3 次，但未跨天，仍保持 Sonnet
+                still_sonnet = next(m for m in hub.store.list_memories(scope) if m.id == m_sonnet_fresh)
+                self.assertEqual(still_sonnet.tier, TIER_SONNET)
+                # 跨天（≥18h）再次被回忆 → 自动晋升 Opus
+                promoted = hub.store.record_memory_recalls(scope, [m_sonnet_fresh], now=t0 + 30 * 3600)
+                self.assertEqual(promoted, [m_sonnet_fresh])
+                refreshed = next(m for m in hub.store.list_memories(scope) if m.id == m_sonnet_fresh)
+                self.assertEqual(refreshed.tier, TIER_OPUS)
+                self.assertGreaterEqual(refreshed.recall_count, 4)
+
+                # 验证 WebUI API 分级筛选、一键确认升 Mythos 与 AI 智能分级
+                class _ClassifyBackend(LLMBackend):
+                    backend_name = "agy_acp"
+
+                    async def start(self) -> None:
+                        return None
+
+                    async def close(self) -> None:
+                        return None
+
+                    async def check_quota(self, *, force: bool = False):
+                        return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                    async def reset_scope(self, scope_key: str) -> None:
+                        return None
+
+                    async def generate(self, req: ReplyRequest) -> ReplyResult:
+                        return ReplyResult("ok", "", {"action": "none"}, 10.0, "agy_acp", "m", "{}")
+
+                    async def complete_text(self, *, scope_key: str, prompt_text: str, schema=None, model_override="", timeout_sec=None, reset_scope=False):
+                        out = {
+                            "items": [
+                                {"id": m_opus, "tier": "mythos", "importance": 9, "subject": "佐言"},
+                                {"id": m_other, "tier": "sonnet", "importance": 2, "subject": "阿明"},
+                                {"id": m_sonnet_old, "tier": "sonnet", "importance": 2, "subject": "佐言"},
+                            ]
+                        }
+                        return (json.dumps(out, ensure_ascii=False), "m", 15.0, {})
+
+                hub.backend = _ClassifyBackend()
+                ui = WebUIServer(hub)
+                async with TestClient(TestServer(ui.app)) as client:
+                    # 手动通过 WebUI 调整 m_other 为 Opus -> 自动加锁 tier_locked=True，后续自动分级不得覆写
+                    r_patch = await client.patch(
+                        f"/api/memories/{m_other}",
+                        json={"scope_key": scope, "tier": "opus", "importance": 6},
+                    )
+                    self.assertEqual(r_patch.status, 200)
+                    d_patch = await r_patch.json()
+                    self.assertTrue(d_patch["ok"])
+                    self.assertTrue(d_patch["tier_locked"])
+
+                    # 72 小时首次自动巡检：从未分类过 -> 立即自动执行；m_opus 直通升 Mythos，m_other 因手动锁定保持 Opus
+                    t_now = time.time()
+                    auto_runs_1 = await hub.run_due_tier_classifications_once(now_ts=t_now)
+                    self.assertEqual(len(auto_runs_1), 1)
+                    # 未满 72h 再次触发 -> 跳过
+                    auto_runs_skip = await hub.run_due_tier_classifications_once(now_ts=t_now + 12 * 3600)
+                    self.assertEqual(auto_runs_skip, [])
+                    # 超过 72h 再次触发 -> 重新自动巡检
+                    auto_runs_2 = await hub.run_due_tier_classifications_once(now_ts=t_now + 73 * 3600)
+                    self.assertEqual(len(auto_runs_2), 1)
+
+                    r_list = await client.get(f"/api/memories?scope={scope}")
+                    self.assertEqual(r_list.status, 200)
+                    d_list = await r_list.json()
+                    by_id = {it["id"]: it for it in d_list["items"]}
+                    # m_opus 自动直通生效为 Mythos，原文未被修改
+                    self.assertEqual(by_id[m_opus]["tier"], TIER_MYTHOS)
+                    self.assertFalse(by_id[m_opus]["pending_mythos"])
+                    self.assertEqual(by_id[m_opus]["content"], "佐言常用 RTX 显卡在本地调试开源模型")
+                    # m_other 因手动锁定，尽管 AI 输出 sonnet 仍被严格保护在 Opus
+                    self.assertEqual(by_id[m_other]["tier"], TIER_OPUS)
+                    self.assertTrue(by_id[m_other]["tier_locked"])
+
+                    # 校验 lifecycle 返回 72h 自动分级状态
+                    r_lc = await client.get(f"/api/memory/lifecycle?scope={scope}")
+                    self.assertEqual(r_lc.status, 200)
+                    tc = (await r_lc.json())["tier_classification"]
+                    self.assertEqual(tc["interval_hours"], 72)
+                    self.assertEqual(tc["mythos_cap"], 12)
+                    self.assertGreater(tc["last_classified_at"], 0)
+
+                    # 校验 12 槽 Mythos 硬上限：填满 12 条后第 13 条模型提议 mythos 自动落为 Opus★8+pending_mythos
+                    cur_m = hub.store.count_pinned_memories(scope)
+                    distinct_anchors = [
+                        "主人对香菜和葱花严重抗拒",
+                        "每周二晚上固定去健身房撸铁",
+                        "家里养的橘猫名字叫做大团子",
+                        "对青霉素和头孢类药物严重过敏",
+                        "日常喝咖啡只选冰美式绝不加糖",
+                        "小汽车每年十月都要记得年检",
+                        "住在靠海小区湿度高怕受潮发霉",
+                        "深夜写代码习惯听纯音乐钢琴曲",
+                        "看电影最讨厌被提前剧透结局",
+                        "每月一号固定要记得缴纳房租水电",
+                        "主人的备用应急邮箱是公司内网",
+                    ]
+                    for idx in range(max(0, 12 - cur_m)):
+                        hub.store.add_memory(scope, distinct_anchors[idx], source="manual", tier="mythos", importance=10)
+                    self.assertEqual(hub.store.count_pinned_memories(scope), 12)
+                    overflow_id = hub.store.apply_memory_op(
+                        scope,
+                        {"action": "add", "target_id": None, "content": "第13条超高优核心锚点规则", "tier": "mythos", "importance": 10},
+                    )
+                    self.assertIsNotNone(overflow_id)
+                    ov_rec = next(m for m in hub.store.list_memories(scope) if m.id == overflow_id)
+                    self.assertEqual(ov_rec.tier, TIER_OPUS)
+                    self.assertTrue(ov_rec.pending_mythos)
+                    self.assertGreaterEqual(ov_rec.importance, 8)
+
+        asyncio.run(_run())
+
+    def test_plugin_marketplace_weather_select_permissions_and_qq_url_guard(self) -> None:
+        import hashlib
+        import io
+        import json as _json
+        import zipfile
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.bot import DafeiyuLiteClient
+        from dafeiyu_lite.config import PACKAGE_ROOT
+        from dafeiyu_lite.integrations import (
+            IntegrationContext,
+            IntegrationSecretStore,
+            PluginError,
+            sanitize_qq_outbound_urls,
+        )
+        from dafeiyu_lite.webui import WebUIServer
+
+        # 0) 确认核心目录已移除内置 weather.py，且官方 catalog.json SHA-256 精确匹配磁盘文件
+        self.assertFalse((PACKAGE_ROOT / "dafeiyu_lite" / "integrations" / "weather.py").exists())
+        ext_dir = PACKAGE_ROOT / "extensions"
+        disk_catalog = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+        avail_entries = [p for p in disk_catalog["plugins"] if p.get("status") == "available"]
+        self.assertTrue(any(p["plugin_id"] == "weather" for p in avail_entries))
+        for p in avail_entries:
+            pid = p["plugin_id"]
+            for f in p["files"]:
+                raw = (ext_dir / pid / f["path"]).read_bytes()
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])
+
+        # 1) QQ 出站裸 URL 自动脱敏
+        sanitized = sanitize_qq_outbound_urls("推荐你听 https://music.163.com/#/song?id=123 超好听！")
+        self.assertNotIn("https://", sanitized)
+        self.assertNotIn("music.163.com", sanitized)
+        self.assertIn("music·163·com", sanitized)
+
+        # 构造模拟远端市场服务
+        bad_sha_mode = {"enabled": False}
+
+        async def _mock_catalog(_request: web.Request) -> web.Response:
+            cat = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+            cat["base_raw_url"] = str(_request.url.origin()) + "/ext"
+            if bad_sha_mode["enabled"]:
+                for p in cat["plugins"]:
+                    if p["plugin_id"] == "weather":
+                        p["files"][0]["sha256"] = "0" * 64
+            return web.json_response(cat)
+
+        async def _mock_ext_file(request: web.Request) -> web.Response:
+            pid = request.match_info["pid"]
+            rel = request.match_info["rel"]
+            fpath = ext_dir / pid / rel
+            if not fpath.is_file():
+                raise web.HTTPNotFound()
+            return web.Response(body=fpath.read_bytes(), content_type="application/octet-stream")
+
+        mock_app = web.Application()
+        mock_app.router.add_get("/catalog.json", _mock_catalog)
+        mock_app.router.add_get("/ext/{pid}/{rel:.+}", _mock_ext_file)
+
+        async def _run() -> None:
+            async with TestServer(mock_app) as mock_srv:
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = Path(tmp) / "rt"
+                    cfg = AppConfig(
+                        runtime_dir=rt,
+                        db_path=rt / "int.sqlite3",
+                        settings_path=rt / "settings.json",
+                        user_location_label="中国·杭州",
+                        extensions_catalog_url=str(mock_srv.make_url("/catalog.json")),
+                    )
+                    # 验证自定义 runtime_dir 自动隔离 integrations 与 plugins 路径
+                    self.assertEqual(cfg.integrations_config_path, rt / "integrations.json")
+                    self.assertEqual(cfg.integrations_secrets_path, rt / "integration_secrets.json")
+                    self.assertEqual(cfg.plugins_dir, rt / "plugins")
+
+                    # 验证独立密钥存储读写与脱敏
+                    sec_store = IntegrationSecretStore(cfg.integrations_secrets_path)
+                    sec_store.update_service("spotify", {"access_token": "tok_1234567890abcdef"})
+                    masked = sec_store.masked_summary("spotify")["access_token"]
+                    self.assertNotIn("1234567890", masked)
+                    self.assertIn("••••", masked)
+
+                    hub = RuntimeHub(cfg, load_persisted=False)
+                    hub.integrations.plugin_store.allow_local_urls = True
+
+                    # 核心启动默认零预装插件
+                    self.assertEqual(hub.integrations.list_summary()["installed_count"], 0)
+                    self.assertEqual(hub.integrations.list_summary()["enabled_count"], 0)
+
+                    # 默认不强制刷新时优先读取随仓库内置的本地 extensions/ 目录
+                    cat_local = await hub.integrations.fetch_catalog(force_remote=False)
+                    self.assertEqual(cat_local["source"], "local")
+
+                    # 验证 SHA-256 不匹配时严格拒绝安装
+                    bad_sha_mode["enabled"] = True
+                    cat_bad = await hub.integrations.fetch_catalog(force_remote=True)
+                    self.assertEqual(cat_bad["source"], "remote")
+                    with self.assertRaises(PluginError):
+                        await hub.integrations.install_catalog_plugin("weather")
+                    self.assertEqual(hub.integrations.list_summary()["installed_count"], 0)
+
+                    # 恢复正确 SHA-256 并从模拟市场按需安装 weather v1.4.0（含 regions_data.json 与 ATTRIBUTION.md）
+                    bad_sha_mode["enabled"] = False
+                    await hub.integrations.fetch_catalog(force_remote=True)
+                    inst_res = await hub.integrations.install_catalog_plugin("weather")
+                    self.assertEqual(inst_res["item"]["service_id"], "weather")
+                    self.assertEqual(inst_res["item"]["plugin_version"], "1.4.0")
+                    self.assertTrue(inst_res["item"]["enabled"])
+                    self.assertEqual(inst_res["summary"]["installed_count"], 1)
+                    self.assertEqual(inst_res["summary"]["enabled_count"], 1)
+                    # 手动关闭后原地重装升级，仍保留用户关闭状态
+                    hub.integrations.update_service("weather", config_updates={"enabled": False})
+                    reinst_res = await hub.integrations.install_catalog_plugin("weather")
+                    self.assertFalse(reinst_res["item"]["enabled"])
+                    self.assertTrue((rt / "plugins" / "weather" / "plugin.py").is_file())
+                    self.assertTrue((rt / "plugins" / "weather" / "regions_data.json").is_file())
+                    self.assertTrue((rt / "plugins" / "weather" / "ATTRIBUTION.md").is_file())
+
+                    # 校验天气配置为全球四级联动（world_cascader）且数据端点可按需返回
+                    schema = inst_res["item"]["config_schema"]
+                    self.assertEqual(schema[0]["type"], "world_cascader")
+                    self.assertEqual(schema[0]["data_url"], "/api/integrations/weather/data/regions")
+
+                    weather = hub.integrations._services["weather"]
+                    # 海外国家/州 0ms 直出开源内置坐标（无外网请求）
+                    us_lat, us_lon, us_lbl = await weather._resolve_city("US|俄勒冈州")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(us_lat, 43.9, delta=1.5)
+                    self.assertAlmostEqual(us_lon, -120.5, delta=2.0)
+                    self.assertIn("俄勒冈", us_lbl)
+                    jp_lat, jp_lon, jp_lbl = await weather._resolve_city("JP|东京")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(jp_lat, 35.68, delta=0.5)
+                    self.assertIn("东京", jp_lbl)
+                    # 中国旧纯文本值与四级结构化值均精确解析
+                    cz_lat, cz_lon, cz_label = await weather._resolve_city("常州")  # type: ignore[attr-defined]
+                    self.assertAlmostEqual(cz_lat, 31.7736, places=2)
+                    self.assertAlmostEqual(cz_lon, 119.9540, places=2)
+                    self.assertIn("常州", cz_label)
+                    eff_city, eff_note = weather._effective_city({"city": "__sync_spacetime__"})  # type: ignore[attr-defined]
+                    self.assertEqual(eff_city, "杭州")
+                    self.assertIn("杭州", eff_note)
+
+                    fetch_calls: list[str] = []
+
+                    async def _fake_fetch(city_raw: str, *, force: bool = False):
+                        fetch_calls.append(city_raw)
+                        summary = f"{city_raw}实时天气：多云，21.5°C（体感21.0°C），今日17~24°C，湿度62%，风速9.5km/h，AQI 42(优)"
+                        data = {"city": city_raw, "temp_c": 21.5, "condition": "多云", "us_aqi": 42}
+                        weather._weather_cache[city_raw] = (1e12, data, summary)  # type: ignore[attr-defined]
+                        return data, summary
+
+                    weather.fetch_city_weather = _fake_fetch  # type: ignore[attr-defined,method-assign]
+
+                    # 启用天气并验证 __sync_spacetime__ 自动联动时空地点
+                    hub.integrations.update_service(
+                        "weather",
+                        config_updates={"enabled": True, "city": "__sync_spacetime__", "allow_in_group": False},
+                    )
+                    await hub.integrations.refresh_ambient_caches()
+                    self.assertEqual(fetch_calls, ["杭州"])
+
+                    # 三级隐私：allow_in_group=False 时，主人私聊可见缓存，群聊不可见缓存，但公共查询动作 query_city 可用
+                    priv_ctx = IntegrationContext(scope_type="private", scope_key="private:owner", is_owner=True)
+                    grp_member_ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友A")
+                    priv_amb, priv_acts = await hub.integrations.build_prompt_context(priv_ctx, "今天冷不冷")
+                    grp_amb, grp_acts = await hub.integrations.build_prompt_context(grp_member_ctx, "今天冷不冷")
+                    self.assertIn("杭州实时天气", priv_amb)
+                    self.assertNotIn("杭州实时天气", grp_amb)
+                    self.assertIn("set_city", priv_acts)
+                    self.assertIn("query_city", grp_acts)
+                    self.assertNotIn("set_city", grp_acts)
+
+                    # 非主人尝试执行 owner_write (set_city) -> 硬性拦截 owner_only
+                    denied = await hub.integrations.execute_op(
+                        {"service": "weather", "action": "set_city", "params": {"city": "上海"}},
+                        grp_member_ctx,
+                    )
+                    self.assertIsNotNone(denied)
+                    assert denied is not None
+                    self.assertFalse(denied.ok)
+                    self.assertEqual(denied.error, "owner_only")
+
+                    # 主人执行 owner_write (set_city) -> 成功并持久化新城市
+                    ok_set = await hub.integrations.execute_op(
+                        {"service": "weather", "action": "set_city", "params": {"city": "成都"}},
+                        priv_ctx,
+                    )
+                    self.assertIsNotNone(ok_set)
+                    assert ok_set is not None
+                    self.assertTrue(ok_set.ok)
+                    self.assertEqual(hub.integrations.get_config("weather")["city"], "成都")
+
+                    # 放开 allow_in_group=True 后，群聊可见默认城市天气状态感知
+                    hub.integrations.update_service("weather", config_updates={"allow_in_group": True})
+                    grp_amb_on, _ = await hub.integrations.build_prompt_context(grp_member_ctx, "你好")
+                    self.assertIn("成都实时天气", grp_amb_on)
+
+                    # 模拟 chat_turn 触发 query_city -> 1 次 followup 闭环汇总回复
+                    class _IntBackend(LLMBackend):
+                        backend_name = "agy_acp"
+
+                        def __init__(self) -> None:
+                            self.calls = 0
+                            self.prompts: list[str] = []
+
+                        async def start(self) -> None:
+                            return None
+
+                        async def close(self) -> None:
+                            return None
+
+                        async def check_quota(self, *, force: bool = False):
+                            return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                        async def reset_scope(self, scope_key: str) -> None:
+                            return None
+
+                        async def generate(self, req: ReplyRequest) -> ReplyResult:
+                            self.calls += 1
+                            self.prompts.append(req.prompt_text)
+                            if self.calls == 1:
+                                return ReplyResult(
+                                    reply="本鱼帮你查一下上海天气~",
+                                    sticker="",
+                                    memory_op={"action": "none", "target_id": None, "content": ""},
+                                    latency_ms=10.0,
+                                    backend_name="agy_acp",
+                                    model_name="m",
+                                    raw_text="{}",
+                                    integration_op={"service": "weather", "action": "query_city", "params": {"city": "上海"}},
+                                )
+                            return ReplyResult(
+                                reply="上海现在多云 21.5°C，体感挺舒服的，空气也不错！",
+                                sticker="",
+                                memory_op={"action": "none", "target_id": None, "content": ""},
+                                latency_ms=12.0,
+                                backend_name="agy_acp",
+                                model_name="m",
+                                raw_text="{}",
+                            )
+
+                    fake_bk = _IntBackend()
+                    hub.backend = fake_bk
+                    turn_res = await hub.chat_turn(
+                        channel="webui_sandbox",
+                        scope_key="group:g1",
+                        scope_type="group",
+                        scope_name="测试群",
+                        sender_id="u2",
+                        sender_label="群友A",
+                        is_owner=False,
+                        text="上海现在天气怎么样？",
+                        allow_memory=False,
+                        persist_turns=False,
+                    )
+                    self.assertEqual(fake_bk.calls, 2)
+                    self.assertIn("上海实时天气：多云，21.5°C", fake_bk.prompts[1])
+                    self.assertIn("上海现在多云 21.5°C", turn_res["reply"])
+                    self.assertTrue(turn_res["integration_action"]["ok"])
+                    self.assertEqual(turn_res["integration_action"]["service"], "weather")
+                    self.assertEqual(turn_res["integration_action"]["action"], "query_city")
+
+                    # 验证 QQ 出站遇到 40034005 外链拦截时自动脱敏重发
+                    class _FakeMsg:
+                        def __init__(self) -> None:
+                            self.sent: list[str] = []
+
+                        async def reply(self, *, content: str, msg_seq: int = 1):
+                            self.sent.append(content)
+                            if "https://" in content:
+                                raise RuntimeError("40034005 不允许发送未备案 URL")
+                            return {"id": "ok-1"}
+
+                    bot_cli = object.__new__(DafeiyuLiteClient)
+                    fmsg = _FakeMsg()
+                    ok_send, mid = await bot_cli._reply_text_with_retry(
+                        fmsg,
+                        "看看这个 https://www.bilibili.com/video/BV1xx411c7mD 超有趣",
+                        scope_type="group",
+                        max_attempts=2,
+                    )
+                    self.assertTrue(ok_send)
+                    self.assertEqual(mid, "ok-1")
+                    self.assertEqual(len(fmsg.sent), 2)
+                    self.assertNotIn("https://", fmsg.sent[1])
+
+                    # 验证 WebUI API: /api/integrations + catalog + upload zip (含 Zip Slip 拦截) + uninstall
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        r_np = await client.post(
+                            "/api/integrations/now-playing",
+                            json={"title": "光年之外", "artist": "邓紫棋", "source_app": "网易云音乐", "allow_in_group": False},
+                        )
+                        self.assertEqual(r_np.status, 200)
+                        r_list = await client.get("/api/integrations")
+                        self.assertEqual(r_list.status, 200)
+                        d_list = await r_list.json()
+                        self.assertEqual(d_list["installed_count"], 1)
+                        self.assertEqual(d_list["enabled_count"], 1)
+                        self.assertTrue(d_list["now_playing"]["active"])
+                        self.assertEqual(d_list["now_playing"]["title"], "光年之外")
+
+                        r_cat = await client.get("/api/integrations/catalog")
+                        self.assertEqual(r_cat.status, 200)
+                        d_cat = await r_cat.json()
+                        self.assertTrue(any(p["plugin_id"] == "wiki_moegirl" for p in d_cat["plugins"]))
+
+                        # 校验只读行政区划数据端点（缓存头 + 200+ 国家 + 常州武进区/溧阳市）
+                        r_reg = await client.get("/api/integrations/weather/data/regions")
+                        self.assertEqual(r_reg.status, 200)
+                        self.assertIn("max-age=86400", r_reg.headers.get("Cache-Control", ""))
+                        d_reg = await r_reg.json()
+                        self.assertGreaterEqual(len(d_reg["countries"]), 200)
+                        self.assertIn("武进区", d_reg["cn_pca"]["江苏省"]["常州市"])
+                        self.assertIn("溧阳市", d_reg["cn_pca"]["江苏省"]["常州市"])
+
+                        # 拦截含路径穿越的恶意 zip
+                        evil_buf = io.BytesIO()
+                        with zipfile.ZipFile(evil_buf, "w") as zf:
+                            zf.writestr("../evil.py", "print(1)")
+                        from aiohttp import FormData
+                        fd_evil = FormData()
+                        fd_evil.add_field("file", evil_buf.getvalue(), filename="evil.zip", content_type="application/zip")
+                        r_evil = await client.post("/api/integrations/plugins/upload", data=fd_evil)
+                        self.assertEqual(r_evil.status, 400)
+
+                        # 上传合法自定义 .zip 插件（单层顶层目录包裹）
+                        good_buf = io.BytesIO()
+                        with zipfile.ZipFile(good_buf, "w") as zf:
+                            zf.writestr(
+                                "demo_hello-main/plugin.json",
+                                _json.dumps({
+                                    "plugin_id": "demo_hello",
+                                    "display_name": "测试打招呼",
+                                    "version": "1.0.0",
+                                    "entry": "plugin.py",
+                                }),
+                            )
+                            zf.writestr(
+                                "demo_hello-main/plugin.py",
+                                (
+                                    "from dafeiyu_lite.integrations.base import ActionResult, BaseIntegration\n"
+                                    "class DemoHello(BaseIntegration):\n"
+                                    "    service_id = 'demo_hello'\n"
+                                    "    display_name = '测试打招呼'\n"
+                                    "    async def execute_action(self, action, params, ctx, config, secrets, update_config):\n"
+                                    "        return ActionResult(ok=True, summary='hi')\n"
+                                    "    async def test_connection(self, config, secrets):\n"
+                                    "        return {'ok': True, 'detail': 'ok'}\n"
+                                ),
+                            )
+                        fd_good = FormData()
+                        fd_good.add_field("file", good_buf.getvalue(), filename="demo_hello.zip", content_type="application/zip")
+                        r_good = await client.post("/api/integrations/plugins/upload", data=fd_good)
+                        self.assertEqual(r_good.status, 200)
+                        d_good = await r_good.json()
+                        self.assertTrue(d_good["ok"])
+                        self.assertEqual(d_good["summary"]["installed_count"], 2)
+
+                        # 热卸载 weather 与 demo_hello
+                        r_del = await client.delete("/api/integrations/plugins/weather")
+                        self.assertEqual(r_del.status, 200)
+                        self.assertFalse((rt / "plugins" / "weather").exists())
+                        r_del2 = await client.delete("/api/integrations/plugins/demo_hello")
+                        self.assertEqual(r_del2.status, 200)
+                        d_del2 = await r_del2.json()
+                        self.assertEqual(d_del2["summary"]["installed_count"], 0)
+
+        asyncio.run(_run())
+
+    def test_wiki_moegirl_extension_lookup_fallback_and_rich_media_delivery(self) -> None:
+        import base64
+        import hashlib
+        import json as _json
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from dafeiyu_lite.bot import DafeiyuLiteClient
+        from dafeiyu_lite.config import PACKAGE_ROOT
+        from dafeiyu_lite.integrations import IntegrationContext
+
+        ext_dir = PACKAGE_ROOT / "extensions"
+        disk_catalog = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+        wm = next(p for p in disk_catalog["plugins"] if p["plugin_id"] == "wiki_moegirl")
+        self.assertEqual(wm["status"], "available")
+        self.assertEqual(wm["version"], "1.0.1")
+        for f in wm["files"]:
+            raw = (ext_dir / "wiki_moegirl" / f["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])
+
+        # 合法 1x1 PNG 测试图（魔数有效）
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+
+        async def _mock_catalog(request: web.Request) -> web.Response:
+            cat = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+            cat["base_raw_url"] = str(request.url.origin()) + "/ext"
+            return web.json_response(cat)
+
+        async def _mock_ext_file(request: web.Request) -> web.Response:
+            fpath = ext_dir / request.match_info["pid"] / request.match_info["rel"]
+            if not fpath.is_file():
+                raise web.HTTPNotFound()
+            return web.Response(body=fpath.read_bytes(), content_type="application/octet-stream")
+
+        # 模拟 moegirl.uk 故障 -> 自动切换 moegirl.icu
+        async def _mock_moe_fail(_request: web.Request) -> web.Response:
+            return web.Response(status=503, text="unavailable")
+
+        async def _mock_moe_ok(request: web.Request) -> web.Response:
+            q = request.query
+            if q.get("list") == "search":
+                sr = q.get("srsearch", "")
+                if "初音未来" in sr:
+                    return web.json_response({
+                        "query": {"search": [{"title": "初音未来", "snippet": "虚拟歌手<span>初音未来</span>"}]}
+                    })
+                return web.json_response({"query": {"search": []}})
+            if q.get("prop") == "extracts":
+                return web.json_response({
+                    "query": {"pages": {"7434": {"title": "初音未来", "extract": "初音未来是 Crypton 推出的虚拟歌手角色。"}}}
+                })
+            if q.get("generator") == "images":
+                img_url = str(request.url.origin()) + "/img/miku.png"
+                return web.json_response({
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "title": "File:Ambox_currentevent.svg",
+                                "imageinfo": [{"mime": "image/svg+xml", "width": 64, "height": 64, "url": img_url}],
+                            },
+                            "2": {
+                                "title": "File:Miku_v6.png",
+                                "imageinfo": [{"mime": "image/png", "width": 800, "height": 900, "thumburl": img_url}],
+                            },
+                        }
+                    }
+                })
+            raise web.HTTPBadRequest()
+
+        async def _mock_wiki_search(request: web.Request) -> web.Response:
+            sr = request.query.get("srsearch", "")
+            if "黑洞" in sr:
+                return web.json_response({"query": {"search": [{"title": "黑洞", "snippet": "时空曲率极强的天体"}]}})
+            return web.json_response({"query": {"search": []}})
+
+        async def _mock_wiki_summary(request: web.Request) -> web.Response:
+            return web.json_response({
+                "type": "standard",
+                "title": "黑洞",
+                "extract": "黑洞是引力极强导致光也无法逃逸的天体。",
+            })
+
+        async def _mock_img(_request: web.Request) -> web.Response:
+            return web.Response(body=tiny_png, content_type="image/png")
+
+        mock_app = web.Application()
+        mock_app.router.add_get("/catalog.json", _mock_catalog)
+        mock_app.router.add_get("/ext/{pid}/{rel:.+}", _mock_ext_file)
+        mock_app.router.add_get("/moe_fail/api.php", _mock_moe_fail)
+        mock_app.router.add_get("/moe_ok/api.php", _mock_moe_ok)
+        mock_app.router.add_get("/wiki/api.php", _mock_wiki_search)
+        mock_app.router.add_get("/wiki/summary/{title}", _mock_wiki_summary)
+        mock_app.router.add_get("/img/miku.png", _mock_img)
+
+        async def _run() -> None:
+            async with TestServer(mock_app) as mock_srv:
+                origin = str(mock_srv.make_url("/")).rstrip("/")
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = Path(tmp) / "rt"
+                    cfg = AppConfig(
+                        runtime_dir=rt,
+                        db_path=rt / "wm.sqlite3",
+                        settings_path=rt / "settings.json",
+                        extensions_catalog_url=f"{origin}/catalog.json",
+                    )
+                    hub = RuntimeHub(cfg, load_persisted=False)
+                    hub.integrations.plugin_store.allow_local_urls = True
+
+                    # 从模拟市场安装 wiki_moegirl
+                    await hub.integrations.fetch_catalog(force_remote=True)
+                    inst = await hub.integrations.install_catalog_plugin("wiki_moegirl")
+                    self.assertEqual(inst["item"]["service_id"], "wiki_moegirl")
+                    schema = inst["item"]["config_schema"]
+                    self.assertEqual(len(schema), 3)
+                    self.assertTrue(all(f["type"] == "select" for f in schema))
+
+                    svc = hub.integrations._services["wiki_moegirl"]
+                    svc._moegirl_mirrors_override = [f"{origin}/moe_fail/api.php", f"{origin}/moe_ok/api.php"]  # type: ignore[attr-defined]
+                    svc._wikipedia_search_url = f"{origin}/wiki/api.php"  # type: ignore[attr-defined]
+                    svc._wikipedia_summary_base = f"{origin}/wiki/summary/"  # type: ignore[attr-defined]
+                    svc._allow_local_urls = True  # type: ignore[attr-defined]
+                    hub.integrations.update_service("wiki_moegirl", config_updates={"enabled": True, "send_image": "on_request"})
+
+                    # 1) 验证萌娘百科镜像切换 + 过滤 SVG 图标选出 PNG 配图
+                    ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友")
+                    res_moe = await hub.integrations.execute_op(
+                        {"service": "wiki_moegirl", "action": "lookup_wiki", "params": {"query": "初音未来", "with_image": True}},
+                        ctx,
+                    )
+                    self.assertIsNotNone(res_moe)
+                    assert res_moe is not None
+                    self.assertTrue(res_moe.ok)
+                    self.assertIn("初音未来", res_moe.summary)
+                    self.assertEqual(res_moe.media_mime, "image/png")
+                    self.assertEqual(res_moe.media_bytes, tiny_png)
+
+                    # 2) 验证萌娘未命中自动跨源兜底中文维基百科
+                    res_wiki = await hub.integrations.execute_op(
+                        {"service": "wiki_moegirl", "action": "lookup_wiki", "params": {"query": "黑洞"}},
+                        ctx,
+                    )
+                    self.assertIsNotNone(res_wiki)
+                    assert res_wiki is not None
+                    self.assertTrue(res_wiki.ok)
+                    self.assertEqual(res_wiki.data["source"], "wikipedia")
+                    self.assertIn("引力极强", res_wiki.summary)
+
+                    # 3) 验证 chat_turn 触发 lookup_wiki(with_image=True) -> Followup + integration_media 返回
+                    class _WikiBackend(LLMBackend):
+                        backend_name = "agy_acp"
+
+                        def __init__(self) -> None:
+                            self.calls = 0
+
+                        async def start(self) -> None:
+                            return None
+
+                        async def close(self) -> None:
+                            return None
+
+                        async def check_quota(self, *, force: bool = False):
+                            return True, QuotaSnapshot(90.0, 90.0, 0.0, "ok")
+
+                        async def reset_scope(self, scope_key: str) -> None:
+                            return None
+
+                        async def generate(self, req: ReplyRequest) -> ReplyResult:
+                            self.calls += 1
+                            if self.calls == 1:
+                                return ReplyResult(
+                                    reply="我去查一下初音未来~",
+                                    sticker="",
+                                    memory_op={"action": "none", "target_id": None, "content": ""},
+                                    latency_ms=10.0,
+                                    backend_name="agy_acp",
+                                    model_name="m",
+                                    raw_text="{}",
+                                    integration_op={
+                                        "service": "wiki_moegirl",
+                                        "action": "lookup_wiki",
+                                        "params": {"query": "初音未来", "with_image": True},
+                                    },
+                                )
+                            return ReplyResult(
+                                reply="初音未来是 Crypton 推出的超人气虚拟歌手，配图发你啦！",
+                                sticker="",
+                                memory_op={"action": "none", "target_id": None, "content": ""},
+                                latency_ms=12.0,
+                                backend_name="agy_acp",
+                                model_name="m",
+                                raw_text="{}",
+                            )
+
+                    hub.backend = _WikiBackend()
+                    turn_res = await hub.chat_turn(
+                        channel="webui_sandbox",
+                        scope_key="group:g1",
+                        scope_type="group",
+                        scope_name="测试群",
+                        sender_id="u2",
+                        sender_label="群友",
+                        is_owner=False,
+                        text="初音未来是谁？顺便给我看张图",
+                        allow_memory=False,
+                        persist_turns=False,
+                    )
+                    self.assertTrue(turn_res["integration_action"]["ok"])
+                    self.assertTrue(turn_res["integration_action"]["has_media"])
+                    self.assertIsNotNone(turn_res["integration_media"])
+                    self.assertEqual(turn_res["integration_media"]["mime"], "image/png")
+                    self.assertEqual(base64.b64decode(turn_res["integration_media"]["b64"]), tiny_png)
+
+                    # 4) 验证 QQ 发送层通过 file_type=1 富媒体上传发送插件配图（无裸 URL）
+                    uploaded_calls: list[dict] = []
+
+                    class _FakeHttp:
+                        async def request(self, route, json=None):
+                            uploaded_calls.append({"path": route.path, "json": json})
+                            return {"file_info": "FI_WIKI_1"}
+
+                    class _FakeMsg:
+                        group_openid = "GRP_1"
+
+                        def __init__(self) -> None:
+                            self.replies: list[dict] = []
+
+                        async def reply(self, **kwargs):
+                            self.replies.append(kwargs)
+                            return {"id": "m1"}
+
+                    bot_cli = object.__new__(DafeiyuLiteClient)
+                    bot_cli.hub = hub
+                    bot_cli.http = _FakeHttp()
+                    fmsg = _FakeMsg()
+                    sent_ok = await bot_cli._try_send_media_bytes(
+                        fmsg,
+                        turn_res["integration_media"]["b64"],
+                        caption="初音未来",
+                        private=False,
+                        sequence=2,
+                    )
+                    self.assertTrue(sent_ok)
+                    self.assertEqual(len(uploaded_calls), 1)
+                    self.assertEqual(uploaded_calls[0]["json"]["file_type"], 1)
+                    self.assertEqual(fmsg.replies[0]["msg_type"], 7)
+                    self.assertEqual(fmsg.replies[0]["media"]["file_info"], "FI_WIKI_1")
+
+                    # 5) 卸载清理验证
+                    await hub.integrations.uninstall_plugin("wiki_moegirl")
+                    self.assertFalse((rt / "plugins" / "wiki_moegirl").exists())
+
+        asyncio.run(_run())
+
+    def test_qr_svg_encoder_and_bilibili_extension_lifecycle(self) -> None:
+        import base64
+        import hashlib
+        import json as _json
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.config import PACKAGE_ROOT
+        from dafeiyu_lite.integrations import IntegrationContext
+        from dafeiyu_lite.integrations.qr_svg import (
+            _build_interleaved_codewords,
+            _pick_version,
+            encode_qr_matrix,
+            encode_qr_svg_data_uri,
+            rs_check_syndrome,
+        )
+        from dafeiyu_lite.webui import WebUIServer
+
+        # 1) 验证 QR SVG 编码器对 126 字节真实 B站扫码链接的输出合法且 RS syndrome 全 0
+        sample_url = "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key=1cb356f243eb280865638547c661688c&from="
+        spec = _pick_version(len(sample_url.encode("utf-8")))
+        ver, dblk, eblk, bcnt, _ = spec
+        self.assertEqual(ver, 6)
+        cw = _build_interleaved_codewords(sample_url.encode("utf-8"), spec)
+        for b in range(bcnt):
+            blk = bytes(cw[b + i * bcnt] for i in range(dblk)) + bytes(cw[dblk * bcnt + b + j * bcnt] for j in range(eblk))
+            self.assertTrue(rs_check_syndrome(blk, eblk))
+        mat = encode_qr_matrix(sample_url)
+        self.assertEqual(len(mat), 41)
+        # 校验左上角 7x7 定位符边框与中心
+        self.assertTrue(mat[0][0] and mat[0][6] and mat[6][0] and mat[6][6] and mat[3][3])
+        self.assertFalse(mat[1][1] or mat[5][5])
+        qr_uri = encode_qr_svg_data_uri(sample_url)
+        self.assertTrue(qr_uri.startswith("data:image/svg+xml;base64,"))
+
+        # 2) 校验 catalog.json 中 bilibili SHA-256 精确匹配磁盘文件
+        ext_dir = PACKAGE_ROOT / "extensions"
+        disk_catalog = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+        bl = next(p for p in disk_catalog["plugins"] if p["plugin_id"] == "bilibili")
+        self.assertEqual(bl["status"], "available")
+        for f in bl["files"]:
+            raw = (ext_dir / "bilibili" / f["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])
+
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        poll_seq = {"step": 0}
+        post_calls: list[tuple[str, dict]] = []
+
+        async def _mock_catalog(request: web.Request) -> web.Response:
+            cat = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+            cat["base_raw_url"] = str(request.url.origin()) + "/ext"
+            return web.json_response(cat)
+
+        async def _mock_ext_file(request: web.Request) -> web.Response:
+            fpath = ext_dir / request.match_info["pid"] / request.match_info["rel"]
+            if not fpath.is_file():
+                raise web.HTTPNotFound()
+            return web.Response(body=fpath.read_bytes(), content_type="application/octet-stream")
+
+        async def _mock_b23(_request: web.Request) -> web.Response:
+            raise web.HTTPFound(location="https://www.bilibili.com/video/BV1AbCdEfGh1?spm_id_from=333")
+
+        async def _mock_wbi_view(request: web.Request) -> web.Response:
+            cover_url = str(request.url.origin()) + "/img/cover.png"
+            return web.json_response({
+                "code": 0,
+                "data": {
+                    "bvid": "BV1AbCdEfGh1",
+                    "aid": 987654,
+                    "title": "大肥鱼实况测试视频",
+                    "owner": {"name": "佐言"},
+                    "tname_v2": "科技",
+                    "duration": 185,
+                    "desc": "这是一个用于测试的视频简介。",
+                    "pic": cover_url,
+                    "stat": {"view": 123456, "danmaku": 456, "like": 7890, "coin": 1234, "favorite": 5678},
+                },
+            })
+
+        async def _mock_popular(_request: web.Request) -> web.Response:
+            return web.json_response({
+                "code": 0,
+                "data": {"list": [{"bvid": "BV1AbCdEfGh1", "title": "热门测试1", "owner": {"name": "UP1"}, "stat": {"view": 50000}}]},
+            })
+
+        async def _mock_qr_gen(_request: web.Request) -> web.Response:
+            return web.json_response({"code": 0, "data": {"url": sample_url, "qrcode_key": "qk_test_1"}})
+
+        async def _mock_qr_poll(_request: web.Request) -> web.Response:
+            poll_seq["step"] += 1
+            if poll_seq["step"] == 1:
+                return web.json_response({"code": 0, "data": {"code": 86101, "message": "未扫码"}})
+            if poll_seq["step"] == 2:
+                return web.json_response({"code": 0, "data": {"code": 86090, "message": "已扫码"}})
+            resp = web.json_response({
+                "code": 0,
+                "data": {
+                    "code": 0,
+                    "url": "https://passport.biligame.com/x/passport-login/web/crossDomain?SESSDATA=secret_sess_999&bili_jct=csrf_888&DedeUserID=42",
+                },
+            })
+            return resp
+
+        async def _mock_history(_request: web.Request) -> web.Response:
+            return web.json_response({
+                "code": 0,
+                "data": {"list": [{"title": "昨天看过的动画杂谈", "author_name": "漫评菌"}]},
+            })
+
+        async def _mock_like(request: web.Request) -> web.Response:
+            data = dict(await request.post())
+            post_calls.append(("like", data))
+            return web.json_response({"code": 0, "message": "0"})
+
+        async def _mock_toview(request: web.Request) -> web.Response:
+            data = dict(await request.post())
+            post_calls.append(("toview", data))
+            return web.json_response({"code": 0, "message": "0"})
+
+        async def _mock_cover(_request: web.Request) -> web.Response:
+            return web.Response(body=tiny_png, content_type="image/png")
+
+        mock_app = web.Application()
+        mock_app.router.add_get("/catalog.json", _mock_catalog)
+        mock_app.router.add_get("/ext/{pid}/{rel:.+}", _mock_ext_file)
+        mock_app.router.add_get("/b23/{code}", _mock_b23)
+        mock_app.router.add_get("/api/x/web-interface/wbi/view", _mock_wbi_view)
+        mock_app.router.add_get("/api/x/web-interface/popular", _mock_popular)
+        mock_app.router.add_get("/api/x/web-interface/history/cursor", _mock_history)
+        mock_app.router.add_post("/api/x/web-interface/archive/like", _mock_like)
+        mock_app.router.add_post("/api/x/v2/history/toview/add", _mock_toview)
+        mock_app.router.add_get("/passport/x/passport-login/web/qrcode/generate", _mock_qr_gen)
+        mock_app.router.add_get("/passport/x/passport-login/web/qrcode/poll", _mock_qr_poll)
+        mock_app.router.add_get("/img/cover.png", _mock_cover)
+
+        async def _run() -> None:
+            async with TestServer(mock_app) as mock_srv:
+                origin = str(mock_srv.make_url("/")).rstrip("/")
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = Path(tmp) / "rt"
+                    cfg = AppConfig(
+                        runtime_dir=rt,
+                        db_path=rt / "bl.sqlite3",
+                        settings_path=rt / "settings.json",
+                        extensions_catalog_url=f"{origin}/catalog.json",
+                    )
+                    hub = RuntimeHub(cfg, load_persisted=False)
+                    hub.integrations.plugin_store.allow_local_urls = True
+
+                    await hub.integrations.fetch_catalog(force_remote=True)
+                    inst = await hub.integrations.install_catalog_plugin("bilibili")
+                    self.assertEqual(inst["item"]["service_id"], "bilibili")
+                    self.assertEqual(inst["item"]["plugin_version"], "1.0.2")
+                    self.assertEqual(inst["item"]["auth_mode"], "qr_cookie")
+                    bili_guide = inst["item"].get("setup_guide")
+                    self.assertIsInstance(bili_guide, dict)
+                    self.assertEqual(len(bili_guide.get("modes") or []), 2)
+                    self.assertTrue(any("passport.bilibili.com" in lk["url"] for lk in (bili_guide.get("quick_links") or [])))
+                    self.assertEqual(len(bili_guide.get("steps") or []), 4)
+                    self.assertGreaterEqual(len(bili_guide.get("faq") or []), 3)
+                    self.assertGreaterEqual(len(bili_guide.get("examples") or []), 3)
+                    for lk in bili_guide.get("quick_links") or []:
+                        self.assertTrue(lk["url"].startswith("https://"))
+
+                    svc = hub.integrations._services["bilibili"]
+                    svc._api_base = f"{origin}/api"  # type: ignore[attr-defined]
+                    svc._passport_base = f"{origin}/passport"  # type: ignore[attr-defined]
+                    svc._b23_base = f"{origin}/b23"  # type: ignore[attr-defined]
+                    svc._allow_local_urls = True  # type: ignore[attr-defined]
+                    hub.integrations.update_service("bilibili", config_updates={"enabled": True, "allow_in_group": False})
+
+                    # 免登录自动展开 b23.tv 短链并预解析视频信息
+                    grp_ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友")
+                    priv_ctx = IntegrationContext(scope_type="private", scope_key="private:owner", is_owner=True)
+                    enriched, _ = await hub.integrations.build_prompt_context(grp_ctx, "看这个 https://b23.tv/abc1234")
+                    self.assertIn("大肥鱼实况测试视频", enriched)
+                    self.assertIn("BV1AbCdEfGh1", enriched)
+
+                    # 免登录查询视频详情并附带封面图字节
+                    vid_res = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "get_video", "params": {"bvid": "BV1AbCdEfGh1", "with_cover": True}},
+                        grp_ctx,
+                    )
+                    self.assertIsNotNone(vid_res)
+                    assert vid_res is not None
+                    self.assertTrue(vid_res.ok)
+                    self.assertEqual(vid_res.media_bytes, tiny_png)
+                    self.assertEqual(vid_res.media_mime, "image/png")
+
+                    # 免登录查热门
+                    pop_res = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "get_popular", "params": {"limit": 3}},
+                        grp_ctx,
+                    )
+                    assert pop_res is not None and pop_res.ok
+                    self.assertIn("热门测试1", pop_res.summary)
+
+                    # WebUI 扫码登录完整状态机（waiting -> scanned -> confirmed）
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        r_st = await client.post("/api/integrations/bilibili/qr/start")
+                        self.assertEqual(r_st.status, 200)
+                        d_st = await r_st.json()
+                        self.assertTrue(d_st["qr_svg_data_uri"].startswith("data:image/svg+xml;base64,"))
+                        qk = d_st["qr_key"]
+
+                        r_p1 = await client.post("/api/integrations/bilibili/qr/poll", json={"qr_key": qk})
+                        self.assertEqual((await r_p1.json())["status"], "waiting")
+                        r_p2 = await client.post("/api/integrations/bilibili/qr/poll", json={"qr_key": qk})
+                        self.assertEqual((await r_p2.json())["status"], "scanned")
+                        r_p3 = await client.post("/api/integrations/bilibili/qr/poll", json={"qr_key": qk})
+                        d_p3 = await r_p3.json()
+                        self.assertEqual(d_p3["status"], "confirmed")
+                        # 脱敏响应不包含明文 SESSDATA
+                        self.assertNotIn("secret_sess_999", _json.dumps(d_p3))
+                        self.assertEqual(hub.integrations.secret_store.get_service("bilibili")["SESSDATA"], "secret_sess_999")
+
+                    # 三级权限校验
+                    r_deny_hist = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "get_history", "params": {}},
+                        grp_ctx,
+                    )
+                    assert r_deny_hist is not None and not r_deny_hist.ok and r_deny_hist.error == "scope_forbidden"
+
+                    r_deny_like = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "like_video", "params": {"bvid": "BV1AbCdEfGh1"}},
+                        grp_ctx,
+                    )
+                    assert r_deny_like is not None and not r_deny_like.ok and r_deny_like.error == "owner_only"
+
+                    r_ok_hist = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "get_history", "params": {}},
+                        priv_ctx,
+                    )
+                    assert r_ok_hist is not None and r_ok_hist.ok and "昨天看过的动画杂谈" in r_ok_hist.summary
+
+                    r_ok_like = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "like_video", "params": {"bvid": "BV1AbCdEfGh1"}},
+                        priv_ctx,
+                    )
+                    assert r_ok_like is not None and r_ok_like.ok
+                    r_ok_wl = await hub.integrations.execute_op(
+                        {"service": "bilibili", "action": "watch_later", "params": {"bvid": "BV1AbCdEfGh1"}},
+                        priv_ctx,
+                    )
+                    assert r_ok_wl is not None and r_ok_wl.ok
+                    self.assertEqual(post_calls[0][1]["csrf"], "csrf_888")
+                    self.assertEqual(post_calls[1][1]["aid"], "987654")
+
+                    # 卸载清理（目录与凭据全部移除）
+                    await hub.integrations.uninstall_plugin("bilibili")
+                    self.assertFalse((rt / "plugins" / "bilibili").exists())
+                    self.assertEqual(hub.integrations.secret_store.get_service("bilibili"), {})
+
+        asyncio.run(_run())
+
+    def test_integration_usage_trace_and_metrics_visibility(self) -> None:
+        from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.integrations.base import (
+            ActionResult,
+            ActionSpec,
+            BaseIntegration,
+            IntegrationContext,
+            PERMISSION_OWNER_WRITE,
+            PERMISSION_PUBLIC_QUERY,
+        )
+
+        tiny_png = bytes.fromhex(
+            "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+            "0000000d49444154789c63f8cfc0f01f00050001ff8999410d0000000049454e44ae426082"
+        )
+
+        class _MockTracePlugin(BaseIntegration):
+            service_id = "wiki_moegirl"
+            display_name = "萌娘百科 & 维基百科"
+            plugin_version = "1.0.1"
+            region = "cn"
+            auth_mode = "none"
+            category = "knowledge"
+            description = "测试插件"
+            is_personal_ambient = False
+
+            def default_config(self) -> dict:
+                return {"enabled": True, "allow_in_group": True}
+
+            def get_cached_ambient(self, config: dict) -> str | None:
+                return "晴 22°C 苏州" if config.get("emit_ambient") else None
+
+            async def enrich_message(self, user_text: str, ctx: IntegrationContext, config: dict, secrets: dict) -> str | None:
+                if "b23.tv" in user_text:
+                    return "已预解析视频：测试标题"
+                return None
+
+            def list_actions(self) -> tuple[ActionSpec, ...]:
+                return (
+                    ActionSpec(
+                        name="lookup_wiki",
+                        description="查词条",
+                        permission=PERMISSION_PUBLIC_QUERY,
+                        params_hint='{"query": "词条"}',
+                        needs_followup=True,
+                    ),
+                    ActionSpec(
+                        name="like_video",
+                        description="点赞",
+                        permission=PERMISSION_OWNER_WRITE,
+                        params_hint='{"bvid": "BV1"}',
+                        needs_followup=False,
+                    ),
+                )
+
+            async def execute_action(self, action, params, ctx, config, secrets, update_config):
+                if action == "lookup_wiki":
+                    return ActionResult(
+                        ok=True,
+                        summary=f"查到 {params.get('query', '')} 的百科摘要",
+                        needs_followup=True,
+                        media_bytes=tiny_png,
+                        media_mime="image/png",
+                        media_caption="词条配图",
+                    )
+                return ActionResult(ok=True, summary="已点赞")
+
+            async def test_connection(self, config: dict, secrets: dict) -> dict:
+                return {"ok": True, "detail": "mock ok"}
+
+        class _FakeTraceBackend(LLMBackend):
+            backend_name = "agy_acp"
+
+            def __init__(self, op_seq: list[dict | None]) -> None:
+                self.op_seq = list(op_seq)
+                self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
+                self.model_catalog = {"gemini-4-carbon-low": "Gemini 4 Carbon (Low)"}
+                self.snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),),
+                )
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
+                return True, self.snap
+
+            async def reset_scope(self, scope_key: str) -> None:
+                return None
+
+            async def generate(self, req: ReplyRequest) -> ReplyResult:
+                op = self.op_seq.pop(0) if self.op_seq else None
+                return ReplyResult(
+                    reply="测试回复",
+                    sticker="",
+                    memory_op={"action": "none", "target_id": None, "content": ""},
+                    latency_ms=50.0,
+                    backend_name="agy_acp",
+                    model_name="gemini-4-carbon-low",
+                    raw_text="{}",
+                    integration_op=op,
+                )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cfg = AppConfig(
+                    agy_model="gemini-4-carbon-low",
+                    runtime_dir=root / "runtime",
+                    db_path=root / "runtime" / "trace.sqlite3",
+                    persona_path=root / "persona.md",
+                    persona_backup_dir=root / "runtime" / "backups",
+                    settings_path=root / "runtime" / "settings.json",
+                    stickers_dir=root / "stickers",
+                    agy_sandbox_dir=root / "runtime" / "agy",
+                    codex_sandbox_dir=root / "runtime" / "codex",
+                    post_review_mode="off",
+                    decision_enabled=False,
+                    web_search_enabled=False,
+                )
+                shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                hub = RuntimeHub(cfg, load_persisted=False)
+
+                # 1) 未启用任何插件时 trace 为空，status 返回 installed/enabled 计数
+                hub.backend = _FakeTraceBackend([None])
+                r0 = await hub.chat_turn(
+                    channel="sandbox",
+                    scope_key="private:u1",
+                    scope_type="private",
+                    scope_name="私聊",
+                    sender_id="u1",
+                    sender_label="佐言",
+                    is_owner=True,
+                    text="你好",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(r0["integrations_trace"], [])
+                snap0 = hub.get_status_snapshot()
+                self.assertEqual(snap0["integrations_installed"], 0)
+                self.assertEqual(snap0["integrations_enabled"], 0)
+                self.assertEqual(snap0["recent_metrics"][0]["integrations_trace"], [])
+
+                # 2) 注册并启用插件后验证 ambient 与 enriched 追踪及统计递增
+                svc = _MockTracePlugin()
+                hub.integrations.register(svc)
+                hub.integrations.update_service("wiki_moegirl", config_updates={"enabled": True, "emit_ambient": True})
+                ctx = IntegrationContext(scope_type="group", scope_key="group:g1", is_owner=False, sender_label="群友")
+                ctx_txt, guide_txt, tr = await hub.integrations.build_prompt_context_with_trace(
+                    ctx, "看这个 https://b23.tv/demo"
+                )
+                self.assertIn("晴 22°C 苏州", ctx_txt)
+                self.assertIn("已预解析视频", ctx_txt)
+                self.assertIn("优先返回可选字段调用对应插件", guide_txt)
+                kinds = [item["kind"] for item in tr]
+                self.assertEqual(kinds, ["ambient", "enriched"])
+                self.assertEqual(tr[0]["short_name"], "萌娘百科")
+                usage_mid = hub.integrations.get_service_summary("wiki_moegirl")["usage"]
+                self.assertEqual(usage_mid["ambient_hits"], 1)
+                self.assertEqual(usage_mid["enrich_hits"], 1)
+                self.assertEqual(usage_mid["total_active"], 1)
+
+                # 3) chat_turn 触发带配图的 lookup_wiki 动作
+                hub.integrations.update_service("wiki_moegirl", config_updates={"emit_ambient": False})
+                hub.backend = _FakeTraceBackend([
+                    {"service": "wiki_moegirl", "action": "lookup_wiki", "params": {"query": "Claude娘"}},
+                    None,
+                ])
+                r1 = await hub.chat_turn(
+                    channel="sandbox",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u2",
+                    sender_label="群友",
+                    is_owner=False,
+                    text="Claude娘是谁",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                self.assertEqual(len(r1["integrations_trace"]), 1)
+                t_act = r1["integrations_trace"][0]
+                self.assertEqual(t_act["kind"], "action")
+                self.assertEqual(t_act["short_name"], "萌娘百科")
+                self.assertEqual(t_act["label"], "查词条")
+                self.assertTrue(t_act["ok"])
+                self.assertTrue(t_act["has_media"])
+                self.assertIn("Claude娘", t_act["detail"])
+                snap1 = hub.get_status_snapshot()
+                self.assertEqual(snap1["integrations_installed"], 1)
+                self.assertEqual(snap1["integrations_enabled"], 1)
+                self.assertEqual(snap1["recent_metrics"][0]["integrations_trace"][0]["label"], "查词条")
+
+                # 4) 权限拒绝（群友调用 owner_only）也被准确记录为 ok=False
+                hub.backend = _FakeTraceBackend([
+                    {"service": "wiki_moegirl", "action": "like_video", "params": {"bvid": "BV1Test"}},
+                ])
+                r2 = await hub.chat_turn(
+                    channel="qq_group",
+                    scope_key="group:g1",
+                    scope_type="group",
+                    scope_name="测试群",
+                    sender_id="u2",
+                    sender_label="群友",
+                    is_owner=False,
+                    text="点赞这个视频",
+                    allow_memory=False,
+                    persist_turns=False,
+                )
+                t_deny = r2["integrations_trace"][0]
+                self.assertEqual(t_deny["kind"], "action")
+                self.assertFalse(t_deny["ok"])
+                self.assertEqual(t_deny["error"], "owner_only")
+                self.assertEqual(t_deny["label"], "点赞")
+
+                usage_end = hub.integrations.get_service_summary("wiki_moegirl")["usage"]
+                self.assertEqual(usage_end["action_calls"], 2)
+                self.assertEqual(usage_end["total_active"], 3)
+                self.assertFalse(usage_end["last_used_ok"])
+
+        asyncio.run(_run())
+
+    def test_owner_cognition_maps_privacy_weather_sync_and_impression(self) -> None:
+        from aiohttp import web
+        from aiohttp.test_utils import TestClient, TestServer
+        from dafeiyu_lite.backends.base import LLMBackend
+        from dafeiyu_lite.cognition import gcj02_to_wgs84, wgs84_to_gcj02
+        from dafeiyu_lite.webui import WebUIServer
+
+        # 1) 验证 GCJ-02 ⇄ WGS-84 纯 Python 坐标互转精度（< 1e-4 度）
+        orig_lat, orig_lon = 31.7736, 119.9540
+        glat, glon = wgs84_to_gcj02(orig_lat, orig_lon)
+        self.assertNotEqual((glat, glon), (orig_lat, orig_lon))
+        back_lat, back_lon = gcj02_to_wgs84(glat, glon)
+        self.assertAlmostEqual(back_lat, orig_lat, places=4)
+        self.assertAlmostEqual(back_lon, orig_lon, places=4)
+
+        # 本地 Mock 高德 + Google Maps 服务
+        async def _amap_geo(request: web.Request) -> web.Response:
+            addr = request.query.get("address", "")
+            return web.json_response(
+                {
+                    "status": "1",
+                    "info": "OK",
+                    "geocodes": [
+                        {
+                            "formatted_address": f"江苏省常州市天宁区{addr}" if "天宁" not in addr else addr,
+                            "province": "江苏省",
+                            "city": "常州市",
+                            "district": "天宁区",
+                            "location": "119.974200,31.781100",
+                        }
+                    ],
+                }
+            )
+
+        async def _amap_around(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "status": "1",
+                    "info": "OK",
+                    "pois": [
+                        {
+                            "name": "霸王茶姬(南大街店)",
+                            "distance": "320",
+                            "address": "延陵西路88号",
+                            "type": "餐饮服务;冷饮店;奶茶店",
+                            "biz_ext": {"rating": "4.8", "cost": "22"},
+                        }
+                    ],
+                }
+            )
+
+        async def _amap_driving(_request: web.Request) -> web.Response:
+            return web.json_response(
+                {
+                    "status": "1",
+                    "info": "OK",
+                    "route": {"paths": [{"distance": "4800", "duration": "720"}]},
+                }
+            )
+
+        google_geo_calls: list[dict[str, str]] = []
+
+        async def _google_geo(request: web.Request) -> web.Response:
+            google_geo_calls.append(dict(request.query))
+            return web.json_response(
+                {
+                    "status": "OK",
+                    "results": [
+                        {
+                            "formatted_address": "Tokyo Tower, Minato City, Tokyo, Japan",
+                            "geometry": {"location": {"lat": 35.65858, "lng": 139.74543}},
+                            "address_components": [
+                                {"long_name": "Japan", "types": ["country"]},
+                                {"long_name": "Tokyo", "types": ["administrative_area_level_1"]},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+        mock_maps = web.Application()
+        mock_maps.router.add_get("/v3/geocode/geo", _amap_geo)
+        mock_maps.router.add_get("/v3/place/around", _amap_around)
+        mock_maps.router.add_get("/v3/direction/driving", _amap_driving)
+        mock_maps.router.add_get("/maps/api/geocode/json", _google_geo)
+
+        class _FakeCogBackend(LLMBackend):
+            backend_name = "agy_acp"
+
+            def __init__(self, op_seq: list[dict | None] | None = None) -> None:
+                self.op_seq = list(op_seq or [])
+                self.seen_prompts: list[str] = []
+                self.quota_guard = QuotaGuard(ttl_sec=300, min_five_hour_pct=10.0, min_weekly_pct=10.0)
+                self.model_catalog = {"gemini-4-carbon-low": "Gemini 4 Carbon (Low)"}
+                self.snap = QuotaSnapshot(
+                    five_hour_remaining_pct=90.0,
+                    weekly_remaining_pct=90.0,
+                    checked_at=0.0,
+                    active_pool="gemini",
+                    pools=(QuotaPool("gemini", "Gemini 模型池", 90.0, 90.0),),
+                )
+
+            async def start(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def check_quota(self, *, force: bool = False) -> tuple[bool, QuotaSnapshot]:
+                return True, self.snap
+
+            async def reset_scope(self, scope_key: str) -> None:
+                return None
+
+            async def generate(self, req: ReplyRequest) -> ReplyResult:
+                self.seen_prompts.append(req.prompt_text)
+                op = self.op_seq.pop(0) if self.op_seq else None
+                return ReplyResult(
+                    reply="周边查好啦！",
+                    sticker="",
+                    memory_op={"action": "none", "target_id": None, "content": ""},
+                    latency_ms=42.0,
+                    backend_name="agy_acp",
+                    model_name="gemini-4-carbon-low",
+                    raw_text="{}",
+                    integration_op=op,
+                )
+
+            async def complete_text(
+                self,
+                *,
+                scope_key: str,
+                prompt_text: str,
+                schema: dict | None = None,
+                model_override: str = "",
+                timeout_sec: float | None = None,
+                reset_scope: bool = False,
+            ) -> tuple[str, str, float, dict]:
+                return (
+                    json.dumps(
+                        {
+                            "bond_title": "深夜频道头号搭档",
+                            "mood": "开心贴贴中",
+                            "mood_note": "刚给老大记完常州小手账，心情满分！",
+                            "summary": "老大平时上夜班还爱折腾本地 AI，虽然嘴硬但超靠谱的~",
+                            "tags": ["常州夜猫子", "本地AI玩家", "好相处", "投喂官"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "gemini-4-carbon-low",
+                    35.0,
+                    {},
+                )
+
+        async def _run() -> None:
+            async with TestServer(mock_maps) as m_srv:
+                origin = str(m_srv.make_url("/")).rstrip("/")
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    cfg = AppConfig(
+                        agy_model="gemini-4-carbon-low",
+                        runtime_dir=root / "runtime",
+                        db_path=root / "runtime" / "cog.sqlite3",
+                        persona_path=root / "persona.md",
+                        persona_backup_dir=root / "runtime" / "backups",
+                        settings_path=root / "runtime" / "settings.json",
+                        stickers_dir=root / "stickers",
+                        agy_sandbox_dir=root / "runtime" / "agy",
+                        codex_sandbox_dir=root / "runtime" / "codex",
+                        post_review_mode="off",
+                        decision_enabled=False,
+                        web_search_enabled=False,
+                    )
+                    shutil.copy2(AppConfig().persona_path, cfg.persona_path)
+                    hub = RuntimeHub(cfg, load_persisted=False)
+                    hub.cognition.maps.amap_base_url = origin
+                    hub.cognition.maps.google_base_url = origin
+                    fake_be = _FakeCogBackend()
+                    hub.backend = fake_be
+
+                    # 写入真实记忆与对话轮次，确保 _collect_impression_sources() 在非空作用域下全路径覆盖
+                    hub.store.add_memory("private:owner_1", "佐言上夜班、白天休息", source="manual", tier=1, pinned=True)
+                    hub.store.append_turn("private:owner_1", role="user", sender_id="owner_1", sender_label="佐言", content="今天降温了")
+
+                    # 安装天气拓展以验证单一位置数据源联动
+                    await hub.integrations.install_catalog_plugin("weather")
+
+                    ui = WebUIServer(hub)
+                    async with TestClient(TestServer(ui.app)) as client:
+                        # 强化主动关怀现默认开启（不计为偏离默认）；关闭后则回到空增量提示词
+                        self.assertIn("主动关怀", hub.cognition.build_prompt_note(scope_type="private", is_owner=True))
+                        self.assertIn("主动关怀", hub.cognition.build_prompt_note(scope_type="group", is_owner=False))
+                        self.assertEqual(hub.cognition.count_active_tuning_overrides(), 0)
+
+                        r_init = await client.get("/api/cognition")
+                        self.assertEqual(r_init.status, 200)
+                        d_init = await r_init.json()
+                        self.assertGreaterEqual(d_init["memory_stats"]["total_sampled"], 1)
+                        self.assertGreaterEqual(d_init["memory_stats"]["recent_turns"], 1)
+                        self.assertEqual(d_init["tuning_overrides_count"], 0)
+                        self.assertIn("此刻生活", d_init["prompt_preview_private"])
+                        self.assertIn("life", d_init)
+                        # 生活引擎默认常开且不可关闭（即使传 enabled=False 仍保持开启）
+                        hub.life.update_settings({"enabled": False})
+                        self.assertTrue(hub.life.is_enabled())
+                        self.assertIn("此刻生活", hub.get_cognition_snapshot()["prompt_preview_private"])
+                        # 保存双渠道地图 Key（脱敏校验）
+                        r_k = await client.post(
+                            "/api/cognition/map-keys",
+                            json={"amap_api_key": "amap_secret_123456", "google_maps_api_key": "gmaps_secret_987654", "provider": "auto"},
+                        )
+                        self.assertEqual(r_k.status, 200)
+                        d_k = await r_k.json()
+                        self.assertNotIn("amap_secret_123456", json.dumps(d_k))
+                        self.assertTrue(d_k["snapshot"]["map_secrets"]["amap"]["configured"])
+                        self.assertTrue(d_k["snapshot"]["map_secrets"]["google"]["configured"])
+
+                        # 双渠道连通测试
+                        r_ta = await client.post("/api/cognition/map-keys/test", json={"provider": "amap"})
+                        self.assertTrue((await r_ta.json())["ok"])
+                        r_tg = await client.post("/api/cognition/map-keys/test", json={"provider": "google"})
+                        self.assertTrue((await r_tg.json())["ok"])
+
+                        # 保存主人档案、详细住址与性格调教，自动同步时空与天气拓展
+                        r_p = await client.post(
+                            "/api/cognition/profile",
+                            json={
+                                "sync_weather": True,
+                                "owner": {
+                                    "nickname": "佐言",
+                                    "call_me": "老大",
+                                    "region_value": "CN|江苏省|常州市|天宁区",
+                                    "detail_address": "和平北路秘密小区88栋808室",
+                                    "timezone": "Asia/Shanghai",
+                                    "group_location_visibility": "city",
+                                },
+                                "bot": {
+                                    "location_label": "美国俄勒冈州 The Dalles",
+                                    "timezone": "America/Los_Angeles",
+                                    "bot_weather_enabled": True,
+                                },
+                                "tuning": {
+                                    "clinginess": 4,
+                                    "teasing": 4,
+                                    "warmth": 5,
+                                    "reply_length": "balanced",
+                                    "sleep_reminder_policy": "never",
+                                },
+                            },
+                        )
+                        self.assertEqual(r_p.status, 200)
+                        self.assertEqual(hub.config.user_location_label, "江苏省·常州市·天宁区")
+                        self.assertNotIn("808室", hub.config.user_location_label)
+                        self.assertEqual(hub.integrations.get_config("weather")["city"], "__sync_spacetime__")
+
+                        # 验证简短镇名 + 四级地区值走 Google 渠道时自动拼接省市区前缀与国家硬限定（防止跨国漂移）
+                        google_geo_calls.clear()
+                        r_geo_short = await client.post(
+                            "/api/cognition/geocode",
+                            json={
+                                "address": "南渡",
+                                "region_value": "CN|江苏省|常州市|溧阳市",
+                                "provider": "google",
+                                "sync_weather": True,
+                            },
+                        )
+                        self.assertEqual(r_geo_short.status, 200)
+                        d_geo_short = await r_geo_short.json()
+                        self.assertTrue(d_geo_short["ok"])
+                        self.assertEqual(len(google_geo_calls), 1)
+                        self.assertEqual(google_geo_calls[0].get("address"), "江苏省常州市溧阳市南渡")
+                        self.assertEqual(google_geo_calls[0].get("components"), "country:CN")
+                        self.assertEqual(google_geo_calls[0].get("region"), "cn")
+                        self.assertEqual(
+                            d_geo_short["snapshot"]["profile"]["owner"]["region_value"],
+                            "CN|江苏省|常州市|溧阳市",
+                        )
+
+                        # 一键地理编码解析精确坐标（自动转为 WGS84 同步给天气）
+                        r_geo = await client.post(
+                            "/api/cognition/geocode",
+                            json={
+                                "address": "江苏省常州市天宁区和平北路秘密小区88栋808室",
+                                "region_value": "CN|江苏省|常州市|天宁区",
+                                "sync_weather": True,
+                            },
+                        )
+                        self.assertEqual(r_geo.status, 200)
+                        d_geo = await r_geo.json()
+                        self.assertTrue(d_geo["ok"])
+                        self.assertTrue(d_geo["snapshot"]["maps_ready"])
+                        self.assertIsNotNone(hub.cognition.get_user_coords_for_weather())
+
+                        # 测试查周边接口
+                        r_nb = await client.post("/api/cognition/nearby-test", json={"keyword": "奶茶", "radius_m": 1500})
+                        d_nb = await r_nb.json()
+                        self.assertTrue(d_nb["ok"])
+                        self.assertIn("霸王茶姬", d_nb["summary"])
+
+                        # 一键生成手账印象
+                        r_imp = await client.post("/api/cognition/impression/refresh")
+                        d_imp = await r_imp.json()
+                        self.assertTrue(d_imp["ok"])
+                        self.assertEqual(d_imp["snapshot"]["profile"]["impression"]["bond_title"], "深夜频道头号搭档")
+                        self.assertEqual(d_imp["status"]["cognition_mood"], "开心贴贴中")
+
+                        # 区域级联数据端点可用
+                        r_reg = await client.get("/api/cognition/regions")
+                        self.assertEqual(r_reg.status, 200)
+                        self.assertIn("cn_pca", await r_reg.json())
+
+                    # 2) 严格隐私边界验证：群聊绝不注入详细住址与 owner_maps，私聊主人正常调用
+                    fake_be.seen_prompts.clear()
+                    fake_be.op_seq = [
+                        {"service": "owner_maps", "action": "search_nearby", "params": {"keyword": "奶茶"}},
+                    ]
+                    r_grp = await hub.chat_turn(
+                        channel="qq_group",
+                        scope_key="group:g_priv_check",
+                        scope_type="group",
+                        scope_name="测试群",
+                        sender_id="u_other",
+                        sender_label="群友",
+                        is_owner=False,
+                        text="附近有啥奶茶",
+                        allow_memory=False,
+                        persist_turns=False,
+                    )
+                    self.assertNotIn("808室", fake_be.seen_prompts[0])
+                    self.assertNotIn("owner_maps", fake_be.seen_prompts[0])
+                    # 即使模型强行输出 owner_maps 动作，群聊也会硬拒绝
+                    self.assertFalse(r_grp["integration_action"]["ok"])
+                    self.assertEqual(r_grp["integration_action"]["error"], "owner_private_only")
+
+                    # 私聊主人：注入详细住址 + owner_maps 正常查到奶茶并写入 integrations_trace
+                    fake_be.seen_prompts.clear()
+                    fake_be.op_seq = [
+                        {"service": "owner_maps", "action": "search_nearby", "params": {"keyword": "奶茶"}},
+                        None,
+                    ]
+                    r_priv = await hub.chat_turn(
+                        channel="qq_private",
+                        scope_key="private:owner_1",
+                        scope_type="private",
+                        scope_name="主人私聊",
+                        sender_id="owner_1",
+                        sender_label="佐言",
+                        is_owner=True,
+                        text="附近有啥好喝的奶茶",
+                        allow_memory=False,
+                        persist_turns=False,
+                    )
+                    self.assertIn("808室", fake_be.seen_prompts[0])
+                    self.assertIn("owner_maps", fake_be.seen_prompts[0])
+                    self.assertIn("绝不主动催主人去睡觉", fake_be.seen_prompts[0])
+                    # 手账印象默认仅页面展示，不重复回灌 Prompt
+                    self.assertNotIn("虽然嘴硬但超靠谱的", fake_be.seen_prompts[0])
+                    self.assertTrue(r_priv["integration_action"]["ok"])
+                    self.assertIn("霸王茶姬", r_priv["integration_action"]["summary"])
+                    map_trace = [t for t in r_priv["integrations_trace"] if t.get("service") == "owner_maps"]
+                    self.assertEqual(len(map_trace), 1)
+                    self.assertEqual(map_trace[0]["short_name"], "地图")
+                    self.assertEqual(map_trace[0]["label"], "查周边")
+
+        asyncio.run(_run())
+
+    def test_steam_extension_store_lookup_vanity_ambient_and_achievements(self) -> None:
+        import base64
+        import hashlib
+        import json as _json
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from dafeiyu_lite.config import PACKAGE_ROOT
+        from dafeiyu_lite.integrations import IntegrationContext, IntegrationManager
+
+        ext_dir = PACKAGE_ROOT / "extensions"
+        catalog = _json.loads((ext_dir / "catalog.json").read_text(encoding="utf-8"))
+        plugin_ids = [p["plugin_id"] for p in catalog["plugins"]]
+        # 已移除 3 个不再需要的占位拓展
+        for removed_id in ("netease_music", "bangumi", "ticktick"):
+            self.assertNotIn(removed_id, plugin_ids)
+
+        steam_entry = next((p for p in catalog["plugins"] if p["plugin_id"] == "steam"), None)
+        self.assertIsNotNone(steam_entry)
+        self.assertEqual(steam_entry["status"], "available")
+        self.assertEqual(steam_entry["version"], "1.0.2")
+        for f in steam_entry["files"]:
+            raw = (ext_dir / "steam" / f["path"]).read_bytes()
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), f["sha256"])
+            self.assertEqual(len(raw), f["size"])
+
+        # 构造最小合法 PNG 封面字节
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII="
+        )
+        fake_sid64 = "76561198000000001"
+        seen_api_keys: list[str] = []
+
+        async def _mock_storesearch(request: web.Request) -> web.Response:
+            term = request.query.get("term", "")
+            if "不存在" in term:
+                return web.json_response({"total": 0, "items": []})
+            return web.json_response({
+                "total": 1,
+                "items": [{
+                    "id": 2358720,
+                    "name": "黑神话：悟空",
+                    "price": {"currency": "CNY", "initial": 26800, "final": 18760},
+                    "tiny_image": str(request.url.origin()) + "/cover/2358720.png",
+                }],
+            })
+
+        async def _mock_appdetails(request: web.Request) -> web.Response:
+            appid = request.query.get("appids", "2358720")
+            return web.json_response({
+                appid: {
+                    "success": True,
+                    "data": {
+                        "type": "game",
+                        "name": "黑神话：悟空",
+                        "steam_appid": int(appid),
+                        "is_free": False,
+                        "price_overview": {
+                            "currency": "CNY",
+                            "initial": 26800,
+                            "final": 18760,
+                            "discount_percent": 30,
+                            "initial_formatted": "¥268.00",
+                            "final_formatted": "¥187.60",
+                        },
+                        "genres": [{"description": "动作"}, {"description": "角色扮演"}],
+                        "release_date": {"coming_soon": False, "date": "2024 年 8 月 20 日"},
+                        "metacritic": {"score": 81},
+                        "recommendations": {"total": 750000},
+                        "short_description": "<p>一款以中国神话为背景的动作角色扮演游戏。</p>",
+                        "developers": ["Game Science"],
+                        "header_image": str(request.url.origin()) + "/cover/2358720.png",
+                    },
+                }
+            })
+
+        async def _mock_cover(_request: web.Request) -> web.Response:
+            return web.Response(body=tiny_png, content_type="image/png")
+
+        async def _mock_server_info(_request: web.Request) -> web.Response:
+            return web.json_response({"servertime": 1798197798})
+
+        async def _mock_player_count(_request: web.Request) -> web.Response:
+            return web.json_response({"response": {"player_count": 14407, "result": 1}})
+
+        async def _mock_vanity(request: web.Request) -> web.Response:
+            seen_api_keys.append(request.query.get("key", ""))
+            if request.query.get("vanityurl") == "zuoyan_test":
+                return web.json_response({"response": {"steamid": fake_sid64, "success": 1}})
+            return web.json_response({"response": {"success": 42, "message": "No match"}})
+
+        async def _mock_summaries(request: web.Request) -> web.Response:
+            seen_api_keys.append(request.query.get("key", ""))
+            return web.json_response({
+                "response": {
+                    "players": [{
+                        "steamid": fake_sid64,
+                        "personaname": "佐言",
+                        "personastate": 1,
+                        "gameextrainfo": "黑神话：悟空",
+                        "gameid": "2358720",
+                    }]
+                }
+            })
+
+        async def _mock_recent(request: web.Request) -> web.Response:
+            seen_api_keys.append(request.query.get("key", ""))
+            return web.json_response({
+                "response": {
+                    "total_count": 2,
+                    "games": [
+                        {"appid": 2358720, "name": "黑神话：悟空", "playtime_2weeks": 360, "playtime_forever": 2400},
+                        {"appid": 1245620, "name": "艾尔登法环", "playtime_2weeks": 120, "playtime_forever": 6000},
+                    ],
+                }
+            })
+
+        async def _mock_owned(request: web.Request) -> web.Response:
+            seen_api_keys.append(request.query.get("key", ""))
+            return web.json_response({
+                "response": {
+                    "game_count": 2,
+                    "games": [
+                        {"appid": 2358720, "name": "黑神话：悟空", "playtime_forever": 2400},
+                        {"appid": 1245620, "name": "艾尔登法环", "playtime_forever": 6000},
+                    ],
+                }
+            })
+
+        async def _mock_achievements(request: web.Request) -> web.Response:
+            seen_api_keys.append(request.query.get("key", ""))
+            return web.json_response({
+                "playerstats": {
+                    "success": True,
+                    "gameName": "黑神话：悟空",
+                    "achievements": [
+                        {"apiname": "a1", "name": "初出茅庐", "achieved": 1, "unlocktime": 100},
+                        {"apiname": "a2", "name": "齐天大圣", "achieved": 1, "unlocktime": 200},
+                        {"apiname": "a3", "name": "未竟之路", "achieved": 0, "unlocktime": 0},
+                    ],
+                }
+            })
+
+        mock_app = web.Application()
+        mock_app.router.add_get("/api/storesearch/", _mock_storesearch)
+        mock_app.router.add_get("/api/appdetails", _mock_appdetails)
+        mock_app.router.add_get("/cover/{name}", _mock_cover)
+        mock_app.router.add_get("/ISteamWebAPIUtil/GetServerInfo/v1/", _mock_server_info)
+        mock_app.router.add_get("/ISteamUserStats/GetNumberOfCurrentPlayers/v1/", _mock_player_count)
+        mock_app.router.add_get("/ISteamUser/ResolveVanityURL/v1/", _mock_vanity)
+        mock_app.router.add_get("/ISteamUser/GetPlayerSummaries/v2/", _mock_summaries)
+        mock_app.router.add_get("/IPlayerService/GetRecentlyPlayedGames/v1/", _mock_recent)
+        mock_app.router.add_get("/IPlayerService/GetOwnedGames/v1/", _mock_owned)
+        mock_app.router.add_get("/ISteamUserStats/GetPlayerAchievements/v1/", _mock_achievements)
+
+        async def _run() -> None:
+            async with TestServer(mock_app) as mock_srv:
+                origin = str(mock_srv.make_url("")).rstrip("/")
+                with tempfile.TemporaryDirectory() as tmp:
+                    rt = Path(tmp) / "rt"
+                    mgr = IntegrationManager(
+                        rt / "integrations.json",
+                        rt / "integration_secrets.json",
+                        plugins_dir=rt / "plugins",
+                        extensions_local_dir=ext_dir,
+                    )
+                    installed = await mgr.install_catalog_plugin("steam")
+                    self.assertTrue(installed["item"]["enabled"])  # 全新安装默认自动开启
+
+                    svc = mgr._services["steam"]
+                    svc._api_base = origin
+                    svc._store_base = origin
+                    svc._allow_local_urls = True
+
+                    owner_priv = IntegrationContext(scope_type="private", scope_key="private:o", is_owner=True)
+                    group_mem = IntegrationContext(scope_type="group", scope_key="group:g", is_owner=False)
+
+                    # 1) 免 Key 场景：链接自动预解析、搜游戏、查详情带封面、连通性测试
+                    enriched_ctx, actions_guide, trace = await mgr.build_prompt_context_with_trace(
+                        group_mem,
+                        "快看这个 https://store.steampowered.com/app/2358720/Black_Myth_Wukong/ 打折啦",
+                    )
+                    self.assertIn("黑神话：悟空", enriched_ctx)
+                    self.assertIn("¥187.60", enriched_ctx)
+                    self.assertIn("-30%", enriched_ctx)
+                    self.assertIn("1.4万", enriched_ctx)
+                    self.assertIn("search_game", actions_guide)
+                    self.assertTrue(any(t["service"] == "steam" and t["short_name"] == "Steam" for t in trace))
+
+                    res_search = await mgr.execute_op(
+                        {"service": "steam", "action": "search_game", "params": {"query": "黑神话"}},
+                        group_mem,
+                    )
+                    self.assertTrue(res_search.ok)
+                    self.assertIn("2358720", res_search.summary)
+                    self.assertIn("¥187.6", res_search.summary)
+
+                    res_game = await mgr.execute_op(
+                        {"service": "steam", "action": "get_game", "params": {"query": "黑神话", "with_cover": True}},
+                        group_mem,
+                    )
+                    self.assertTrue(res_game.ok)
+                    self.assertEqual(res_game.media_bytes, tiny_png)
+                    self.assertEqual(res_game.media_mime, "image/png")
+                    self.assertIn("81", res_game.summary)
+
+                    t_nokey = await mgr.test_service("steam")
+                    self.assertTrue(t_nokey["ok"])
+                    self.assertIn("未配 Key/SteamID", t_nokey["detail"])
+
+                    # 校验完整分步接入向导菜单协议
+                    steam_summary = mgr.get_service_summary("steam")
+                    guide = steam_summary.get("setup_guide")
+                    self.assertIsInstance(guide, dict)
+                    self.assertEqual(len(guide.get("modes") or []), 2)
+                    self.assertGreaterEqual(len(guide.get("quick_links") or []), 4)
+                    for lk in guide.get("quick_links") or []:
+                        self.assertTrue(lk["url"].startswith("https://"))
+                    self.assertEqual(len(guide.get("steps") or []), 4)
+                    self.assertEqual(guide["steps"][0]["link_url"], "https://steamcommunity.com/dev/apikey")
+                    self.assertEqual(guide["steps"][0]["copy_text"], "localhost")
+                    self.assertGreaterEqual(len(guide.get("faq") or []), 3)
+                    self.assertGreaterEqual(len(guide.get("examples") or []), 3)
+
+                    # 兼容从 Steam 账户明细直接粘贴带前缀的 "Steam ID: ..."
+                    mgr.update_service(
+                        "steam",
+                        config_updates={"steam_id": f"Steam ID: {fake_sid64}"},
+                        secret_updates={"api_key": "STEAM_TEST_KEY_123"},
+                    )
+                    r_prefixed = await mgr.execute_op({"service": "steam", "action": "get_status", "params": {}}, owner_priv)
+                    self.assertTrue(r_prefixed.ok)
+                    self.assertIn("正在玩《黑神话：悟空》", r_prefixed.summary)
+
+                    # 2) 配置 API Key + 自定义主页链接
+                    mgr.update_service(
+                        "steam",
+                        config_updates={"steam_id": "https://steamcommunity.com/id/zuoyan_test/"},
+                        secret_updates={"api_key": "STEAM_TEST_KEY_123"},
+                    )
+                    refreshed = await mgr.refresh_ambient_caches()
+                    self.assertIn("steam", refreshed)
+                    self.assertIn("此刻正在玩《黑神话：悟空》", refreshed["steam"])
+                    self.assertIn("6.0 小时", refreshed["steam"])
+                    self.assertIn("STEAM_TEST_KEY_123", seen_api_keys)
+
+                    # 群聊默认隔离个人状态与隐私动作
+                    grp_ctx, grp_actions, _ = await mgr.build_prompt_context_with_trace(group_mem, "你好")
+                    self.assertNotIn("此刻正在玩", grp_ctx)
+                    self.assertNotIn("get_status", grp_actions)
+                    res_grp_deny = await mgr.execute_op(
+                        {"service": "steam", "action": "get_status", "params": {}},
+                        group_mem,
+                    )
+                    self.assertFalse(res_grp_deny.ok)
+                    self.assertEqual(res_grp_deny.error, "scope_forbidden")
+
+                    # 主人私聊正常读取在玩、近两周、游戏库与成就进度
+                    priv_ctx, priv_actions, _ = await mgr.build_prompt_context_with_trace(owner_priv, "你好")
+                    self.assertIn("此刻正在玩《黑神话：悟空》", priv_ctx)
+                    self.assertIn("get_achievements", priv_actions)
+
+                    r_st = await mgr.execute_op({"service": "steam", "action": "get_status", "params": {}}, owner_priv)
+                    self.assertTrue(r_st.ok)
+                    self.assertIn("正在玩《黑神话：悟空》", r_st.summary)
+
+                    r_rec = await mgr.execute_op({"service": "steam", "action": "get_recent_games", "params": {}}, owner_priv)
+                    self.assertTrue(r_rec.ok)
+                    self.assertIn("艾尔登法环", r_rec.summary)
+
+                    r_lib = await mgr.execute_op(
+                        {"service": "steam", "action": "get_library", "params": {"query": "法环"}},
+                        owner_priv,
+                    )
+                    self.assertTrue(r_lib.ok)
+                    self.assertIn("100.0 小时", r_lib.summary)
+
+                    r_ach = await mgr.execute_op(
+                        {"service": "steam", "action": "get_achievements", "params": {"query": "黑神话"}},
+                        owner_priv,
+                    )
+                    self.assertTrue(r_ach.ok)
+                    self.assertIn("2/3", r_ach.summary)
+                    self.assertIn("66.7%", r_ach.summary)
+                    self.assertIn("齐天大圣", r_ach.summary)
+
+                    # 放行群聊后，群聊也可读取个人游戏状态
+                    mgr.update_service("steam", config_updates={"allow_in_group": True})
+                    r_grp_ok = await mgr.execute_op({"service": "steam", "action": "get_status", "params": {}}, group_mem)
+                    self.assertTrue(r_grp_ok.ok)
+
+                    t_ok = await mgr.test_service("steam")
+                    self.assertTrue(t_ok["ok"])
+                    self.assertIn("佐言", t_ok["detail"])
+                    self.assertIn("正在玩《黑神话：悟空》", t_ok["detail"])
+
+        asyncio.run(_run())
 
 
     def test_sanitize_qq_plain_text_markdown_stripping(self) -> None:

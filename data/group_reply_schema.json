@@ -11,9 +11,38 @@
       "properties": {
         "action": { "type": "string", "enum": ["none", "add", "update"] },
         "target_id": { "type": ["integer", "null"] },
-        "content": { "type": "string" }
+        "content": { "type": "string" },
+        "tier": { "type": "string", "enum": ["mythos", "opus", "sonnet"] },
+        "importance": { "type": "integer", "minimum": 1, "maximum": 10 },
+        "subject": { "type": "string" },
+        "trigger_tags": { "type": "string" }
       },
       "required": ["action", "target_id", "content"],
+      "additionalProperties": false
+    },
+    "integration_op": {
+      "type": ["object", "null"],
+      "properties": {
+        "service": { "type": "string" },
+        "action": { "type": "string" },
+        "params": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      },
+      "required": ["service", "action"],
+      "additionalProperties": false
+    },
+    "mood_op": {
+      "type": ["object", "null"],
+      "properties": {
+        "mood": { "type": "integer", "minimum": -12, "maximum": 15 },
+        "energy": { "type": "integer", "minimum": -8, "maximum": 8 },
+        "satiety": { "type": "integer", "minimum": -8, "maximum": 10 },
+        "warmth": { "type": "integer", "minimum": -6, "maximum": 12 },
+        "empathy": { "type": "string", "enum": ["none", "caring"] },
+        "reason": { "type": "string" }
+      },
       "additionalProperties": false
     }
   },

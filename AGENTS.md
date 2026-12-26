@@ -46,3 +46,8 @@ description: 大肥鱼轻量单服务 QQ 机器人 (dafeiyu-lite) 核心架构�
 - 本仓库为**公开仓库**，严禁提交 `.env`、`runtime/`（含 SQLite 数据库与 `settings.json`）、`/etc/dafeiyu-web-auth.json`、任何密钥/AppSecret/OpenID/私密域名账号或服务器真实 IP。
 - 如生产环境的表情包库新增图片或修改了情绪标签/场景元数据，发布代码前应通过 `scripts/export_sticker_manifest.py` 只读导出刷新 `data/stickers_manifest.json`（禁止直接提交 `runtime/dafeiyu_lite.sqlite3`）。
 - 新增或升级动图表情包时，必须保持真实多帧动图（禁止压成静态图），单文件控制在 `≤ 3.8 MB`（同时兼容 QQ 10 MB 与 `gemini-embedding-2` 4 MB `inlineData` 上限），静态图原位升级动图后需删除旧文件、清除旧 `sticker_vectors` 行并重建向量索引。
+
+## 7. 按功能拆分提交与多仓库分批推送规范
+- **单一功能原子提交**：除向个人主仓（`origin/main`）同步外，项目功能还需要按功能模块分批推送或提 PR 至外部/合作仓库。今后每次迭代**严禁将多个彼此独立的功能域混入同一个 Commit**（例如记忆引擎改动与历史弹窗 UI 重构必须分拆为独立提交），确保每个提交/分支职责单一、可独立审查与回溯。
+- **不改写已推送 `main` 历史**：个人主仓 `origin/main` 保持线性演进，严禁为拆分历史而对已推送的 `main` 执行 `force-push`。
+- **本地分批同步分支命名与校验**：对外分批同步时，统一在本地按功能域与依赖顺序创建 `sync/<两位序号>-<功能简称>` 独立分支（如 `sync/01-vector-engine`、`sync/04-chat-history-and-media`、`sync/06-memory-tiers-mythos-opus-sonnet`）；推送外部仓库前须确认每个分支树状态干净、符合本文件第 6 节公开脱敏红线，并通过对应模块单元测试与前端 CSP/DOM 检查。

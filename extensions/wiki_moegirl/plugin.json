@@ -1,0 +1,13 @@
+{
+  "plugin_id": "wiki_moegirl",
+  "display_name": "萌娘百科 & 维基百科",
+  "version": "1.0.1",
+  "entry": "plugin.py",
+  "class_name": "WikiMoegirlIntegration",
+  "region": "cn",
+  "category": "knowledge",
+  "auth_mode": "none",
+  "min_core_version": "0.18.0",
+  "author": "dafeiyu-lite",
+  "description": "聊天中随时查阅二次元角色、动画、游戏、网络热梗与通用百科词条摘要；萌娘百科与中文维基双源互补，问到不熟的梗或科普时直接讲清楚，想看角色/词条配图也能直接发进聊天。"
+}

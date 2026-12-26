@@ -15,7 +15,31 @@ DEFAULT_COOLDOWN_STEPS: tuple[int, ...] = (60, 300, 900, 1800)
 
 def is_retriable_quota_status(status: int) -> bool:
     """判断 HTTP 状态码是否属于限额、配额、权限或服务端临时故障。"""
-    return int(status) in (429, 403, 500, 502, 503, 504)
+    return int(status) in (429, 401, 403, 500, 502, 503, 504)
+
+
+def gemini_error(status: int, body: str) -> tuple[str, bool]:
+    """错误可能含凭据和对话片段，只返回本地生成的说明与是否需要冷却。"""
+    detail = body[:8192].casefold()
+    bad_key = any(code in detail for code in (
+        "api_key_invalid", "api key not valid", "api_key_expired", "api key expired",
+        "api_key_not_found", "reported as leaked",
+    ))
+    if bad_key:
+        reason = "API_KEY_INVALID，请在对应渠道重新配置有效密钥"
+    elif "user location is not supported" in detail:
+        reason = "当前地区不可用"
+    elif "service_disabled" in detail:
+        reason = "项目尚未启用此服务"
+    elif "billing_disabled" in detail:
+        reason = "当前项目未开通计费"
+    else:
+        reason = {
+            400: "请检查模型名称及请求参数", 401: "身份验证失败",
+            403: "请检查项目与密钥权限", 404: "模型或接口不可用",
+            429: "请求受限或配额已用完",
+        }.get(status, "服务请求失败")
+    return f"HTTP {status} · {reason}", bad_key or is_retriable_quota_status(status)
 
 
 def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:

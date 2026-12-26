@@ -1,0 +1,13 @@
+{
+  "plugin_id": "weather",
+  "display_name": "实时天气与空气质量",
+  "version": "1.4.0",
+  "entry": "plugin.py",
+  "class_name": "WeatherIntegration",
+  "region": "cn",
+  "category": "companion",
+  "auth_mode": "none",
+  "min_core_version": "0.19.2",
+  "author": "dafeiyu-lite",
+  "description": "自动跟随「认知与印象」中填写的主人住址或精准坐标，实时感知主人与大肥鱼双地气温、体感温度、今日高低温、降雨概率与空气质量（AQI），天冷下雨或雾霾时在聊天中自然提醒穿衣带伞；也支持全球四级行政区划手动指定或随时查询任意城市。"
+}

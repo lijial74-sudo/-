@@ -16,7 +16,7 @@ import aiohttp
 
 from .api_resilience import (
     ApiCircuitBreaker,
-    is_retriable_quota_status,
+    gemini_error,
     ordered_gemini_credentials,
     parse_retry_after,
 )
@@ -189,15 +189,35 @@ class GeminiEmbeddingClient:
         task_type: str,
         include_task_type: bool,
     ) -> dict:
+        # Embedding 2 的文本检索约定写在正文里。旧版 001 继续使用 taskType，
+        # 图文联合输入保留原始 parts，单条和批量请求走同一个构造器。
+        if self._supports_multimodal() and include_task_type and len(parts) == 1 and "text" in parts[0]:
+            prefix = {
+                "RETRIEVAL_QUERY": "task: search result | query: ",
+                "RETRIEVAL_DOCUMENT": "title: none | text: ",
+                "QUESTION_ANSWERING": "task: question answering | query: ",
+            }.get(task_type, "")
+            parts = [{"text": prefix + parts[0]["text"]}]
         payload: dict = {
             "content": {"parts": parts},
             "outputDimensionality": self.dim,
         }
         if creds.provider == "ai_studio":
             payload["model"] = f"models/{self.model}"
-        if include_task_type and task_type:
+        if include_task_type and task_type and not self._supports_multimodal():
             payload["taskType"] = task_type
         return payload
+
+    def _validated_vector(self, item: object) -> array.array | None:
+        values = item.get("values") if isinstance(item, dict) else None
+        if not isinstance(values, list) or len(values) != self.dim:
+            return None
+        if any(type(v) not in (float, int) for v in values):
+            return None
+        try:
+            return normalize_vector(values) or None
+        except (ValueError, OverflowError):
+            return None
 
     async def embed_content(
         self,
@@ -234,7 +254,7 @@ class GeminiEmbeddingClient:
         should_trip_breaker = False
 
         timeout = aiohttp.ClientTimeout(total=max(1.5, float(timeout_sec)))
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.endpoint_override) as session:
             for idx, creds in enumerate(creds_list):
                 url = self.endpoint_override or _embed_endpoint(creds, self.model, batch=False)
                 headers = {
@@ -251,10 +271,10 @@ class GeminiEmbeddingClient:
                     async with session.post(url, json=payload, headers=headers) as resp:
                         if resp.status == 200:
                             data = await resp.json()
-                            raw_vals = (data.get("embedding") or {}).get("values") or []
-                            vec = normalize_vector(raw_vals)
+                            vec = self._validated_vector(data.get("embedding") if isinstance(data, dict) else None)
                             if not vec:
-                                last_err = "响应缺少有效 embedding.values"
+                                last_err = f"响应向量无效或与请求的 {self.dim} 维不一致"
+                                should_trip_breaker = True
                                 continue
                             failed_over = idx > 0
                             if credentials is None:
@@ -271,16 +291,13 @@ class GeminiEmbeddingClient:
                         ra = parse_retry_after(resp.headers)
                         if ra is not None:
                             retry_after = max(retry_after or 0.0, ra)
-                        safe_body = body[:140].replace(creds.api_key, "***")
-                        last_err = f"HTTP {resp.status}: {safe_body}"
-                        if is_retriable_quota_status(resp.status):
-                            should_trip_breaker = True
+                        last_err, cooldown = gemini_error(resp.status, body)
+                        should_trip_breaker |= cooldown
                         # 仅当存在备用渠道时继续热备尝试，否则立即结束
                         if idx + 1 >= len(creds_list):
                             break
                 except Exception as err:
-                    msg = f"{type(err).__name__}: {err}" if str(err) else type(err).__name__
-                    last_err = msg.replace(creds.api_key, "***")[:140]
+                    last_err = type(err).__name__
                     should_trip_breaker = True
                     if idx + 1 >= len(creds_list):
                         break
@@ -315,7 +332,7 @@ class GeminiEmbeddingClient:
         creds_list = ordered_gemini_credentials(self.config)
         timeout = aiohttp.ClientTimeout(total=max(3.0, float(timeout_sec)))
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=not self.endpoint_override) as session:
             for start in range(0, total, step):
                 if not self.breaker.allow_request():
                     break
@@ -334,12 +351,11 @@ class GeminiEmbeddingClient:
                         }
                         payload = {
                             "requests": [
-                                {
-                                    "model": f"models/{self.model}",
-                                    "content": {"parts": [{"text": (t or "").strip()[:4000] or " "}]},
-                                    "taskType": task_type,
-                                    "outputDimensionality": self.dim,
-                                }
+                                self._build_single_payload(
+                                    creds=creds,
+                                    parts=[{"text": (t or "").strip()[:4000] or " "}],
+                                    task_type=task_type, include_task_type=True,
+                                )
                                 for t in chunk
                             ]
                         }
@@ -348,26 +364,24 @@ class GeminiEmbeddingClient:
                                 if resp.status == 200:
                                     data = await resp.json()
                                     embs = data.get("embeddings") or []
-                                    if len(embs) == len(chunk):
-                                        for offset, item in enumerate(embs):
-                                            vec = normalize_vector((item or {}).get("values") or [])
-                                            out[start + offset] = vec if vec else None
-                                        self.breaker.record_success(creds.provider, failed_over=(idx > 0))
-                                        self.last_error = ""
-                                        chunk_done = True
-                                        break
-                                elif resp.status in (400, 404):
-                                    # 批量接口不可用时平滑回退逐条调用
-                                    break
+                                    if isinstance(embs, list) and len(embs) == len(chunk):
+                                        vectors = [self._validated_vector(item) for item in embs]
+                                        if all(vectors):
+                                            out[start:start + len(chunk)] = vectors
+                                            self.breaker.record_success(creds.provider, failed_over=(idx > 0))
+                                            self.last_error = ""
+                                            chunk_done = True
+                                            break
                                 else:
                                     body = await resp.text()
                                     ra = parse_retry_after(resp.headers)
-                                    self.last_error = f"HTTP {resp.status}: {body[:140].replace(creds.api_key, '***')}"
-                                    if idx + 1 >= len(creds_list) and is_retriable_quota_status(resp.status):
+                                    self.last_error, cooldown = gemini_error(resp.status, body)
+                                    # 凭据失效也可能返回 400，避免将整个批次拆成数十次无效请求。
+                                    if idx + 1 >= len(creds_list) and cooldown:
                                         self.breaker.record_failure(self.last_error, retry_after_sec=ra)
                                     continue
                         except Exception as err:
-                            self.last_error = f"{type(err).__name__}: {err}".replace(creds.api_key, "***")[:140]
+                            self.last_error = type(err).__name__
                             if idx + 1 >= len(creds_list):
                                 self.breaker.record_failure(self.last_error)
 
