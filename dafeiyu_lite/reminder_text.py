@@ -11,10 +11,10 @@ from .private_notebook import safe_private_text
 
 EXAMPLE = "还没设置。请把时间和事情说清楚，比如「明早八点提醒我带伞」或「20分钟后提醒我喝水」。"
 REPEATS = {"once": "单次", "daily": "每天", "weekdays": "工作日", "weekly": "每周"}
-_NUMBER = r"(?:[0-9]{1,5}|[零〇一二两三四五六七八九十]{1,3})"
+_NUMBER = r"(?:[0-9]{1,5}|[零〇][0-9]|[零〇一二两三四五六七八九十]{1,3})"
 _DAYS = "一二三四五六日"
 _DURATION = re.compile(
-    rf"(?:(?P<half>半个?小时|一刻钟)|(?P<num>{_NUMBER})(?P<unit>分钟|分|个半小时|个?小时|天))"
+    rf"(?:(?P<half>半个?小时|一刻钟)|(?P<half_hour>0|[1-9][0-9]{{0,4}})\.5个?小时|(?P<num>{_NUMBER})(?P<unit>分钟|分|个半小时|个?小时|天))"
 )
 _CLOCK = re.compile(
     rf"(?P<period>早上|早晨|清晨|上午|中午|下午|傍晚|晚上|夜里|凌晨)?\s*"
@@ -53,6 +53,8 @@ def _int(value: str) -> int:
         return digits.index(value)
     if len(value) == 2 and value[0] == "零" and value[1] in digits:
         return digits.index(value[1])
+    if len(value) == 2 and value[0] == "零" and value[1].isascii() and value[1].isdecimal():
+        return int(value[1])
     raise ValueError(EXAMPLE)
 
 
@@ -62,10 +64,13 @@ def minutes(text: str) -> int:
         raise ValueError("请说明推迟多久，比如「推迟提醒 1 10分钟」。")
     if m["half"]:
         return 15 if m["half"] == "一刻钟" else 30
-    unit = m["unit"]
-    n = _int(m["num"]) * (1440 if unit == "天" else 60 if unit.endswith("小时") else 1)
-    if unit == "个半小时":
-        n += 30
+    if m["half_hour"] is not None:
+        n = int(m["half_hour"]) * 60 + 30
+    else:
+        unit = m["unit"]
+        n = _int(m["num"]) * (1440 if unit == "天" else 60 if unit.endswith("小时") else 1)
+        if unit == "个半小时":
+            n += 30
     if not 1 <= n <= 366 * 1440:
         raise ValueError("间隔需要在 1 分钟到 366 天之间。")
     return n

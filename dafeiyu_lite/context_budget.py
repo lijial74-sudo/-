@@ -21,8 +21,11 @@ def excerpt(text: str, terms: set[str], limit: int) -> str:
         return text
     if limit <= 4:
         return head_tail(text, limit)
+    normalized = {t.lower() for t in (terms or ()) if t}
+    if not normalized:
+        return head_tail(text, limit)
     lower = text.lower()
-    positions = [lower.find(t) for t in sorted(terms, key=lambda t: (-len(t), t))[:32]]
+    positions = [lower.find(t) for t in sorted(normalized, key=lambda t: (-len(t), t))[:32]]
     positions = [p for p in positions if p >= 0]
     if not positions:
         return head_tail(text, limit)

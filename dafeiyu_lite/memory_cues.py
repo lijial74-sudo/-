@@ -162,16 +162,22 @@ def memory_document(content: str, tags: str) -> str:
     return f"{content} | 触发词：{tags}" if tags else content
 
 
+_DETAIL_MARKER_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?|[零一二三四五六七八九十两半]+)"
+    r"(?:分糖|点半|分钟|小时|毫升|公斤|千克|毫克|[小大]勺|点|次|天|杯|月|日|份|勺|克|元|岁|ml|kg|g)|"
+    r"\d+(?:\.\d+)?|(?:星期|礼拜|周)[一二三四五六日天末]|上午|下午|晚上|凌晨|"
+    r"不再|不要|不能|改成|换成|过敏|"
+    r"无糖|微糖|三分糖|五分糖|半糖|七分糖|少糖|全糖|正常糖|"
+    r"去冰|少冰|正常冰|多冰|冰的|冷的|热的|温的|热饮|冰饮"
+)
+
+
 def has_new_detail(old: str, new: str) -> bool:
     """避免把新增的时间、数量、口味等细节当成重复记忆吞掉。"""
     if old in new and len(new) - len(old) >= 3:
         return True
-    markers = (r"(?:\d+(?:\.\d+)?|[零一二三四五六七八九十两半]+)"
-               r"(?:分糖|点半|分钟|小时|毫升|公斤|千克|毫克|[小大]勺|点|次|天|杯|月|日|份|勺|克|元|岁|ml|kg|g)|"
-               r"\d+(?:\.\d+)?|(?:星期|礼拜|周)[一二三四五六日天末]|上午|下午|晚上|凌晨|"
-               r"不再|不要|不能|改成|换成|过敏|无糖|少糖|半糖|全糖|去冰|少冰|热的|冷的")
     # 保留顺序和次数，例如「周三早上、周五晚上」与「周五早上、周三晚上」。
-    return re.findall(markers, old.casefold()) != re.findall(markers, new.casefold())
+    return _DETAIL_MARKER_RE.findall(old.casefold()) != _DETAIL_MARKER_RE.findall(new.casefold())
 
 
 _WEEKDAY_RE = re.compile(r"(?:星期|礼拜|周)[一二三四五六日天末]")

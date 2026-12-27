@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import timezone
+from email.utils import parsedate_to_datetime
+import math
 import time
 from typing import TYPE_CHECKING, Mapping
 
@@ -46,7 +49,11 @@ def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     """安全解析响应头中的 Retry-After 秒数（限制在 5 ~ 1800 秒）。"""
     if not headers:
         return None
-    raw = headers.get("Retry-After") or headers.get("retry-after")
+    raw = None
+    for key, value in headers.items():
+        if str(key).casefold() == "retry-after" and value is not None:
+            raw = value
+            break
     if raw is None:
         return None
     text = str(raw).strip()
@@ -55,8 +62,14 @@ def parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     try:
         secs = float(text)
     except ValueError:
-        return None
-    if secs <= 0:
+        try:
+            dt = parsedate_to_datetime(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            secs = dt.timestamp() - time.time()
+        except (ValueError, TypeError, OverflowError, IndexError, OSError):
+            return None
+    if not math.isfinite(secs) or secs <= 0:
         return None
     return max(5.0, min(1800.0, secs))
 

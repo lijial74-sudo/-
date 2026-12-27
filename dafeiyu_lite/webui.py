@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from pathlib import Path
@@ -520,21 +521,32 @@ class WebUIServer:
     def _parse_expires_arg(body: dict) -> tuple[bool, float]:
         if "expires_in_days" in body:
             raw = body.get("expires_in_days")
+            if isinstance(raw, bool):
+                return False, 0.0
             if raw in (None, "", 0, "0"):
                 return True, 0.0
             try:
-                days = max(1, min(365, int(raw)))
+                if isinstance(raw, float) and not math.isfinite(raw):
+                    return False, 0.0
+                days = int(raw)
+                if days <= 0:
+                    return False, 0.0
+                days = min(365, days)
                 return True, time.time() + days * 86400.0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False, 0.0
         if "expires_at" in body:
             raw = body.get("expires_at")
+            if isinstance(raw, bool):
+                return False, 0.0
             if raw in (None, "", 0, "0"):
                 return True, 0.0
             try:
                 val = float(raw)
+                if not math.isfinite(val) or val < 0.0:
+                    return False, 0.0
                 return True, max(0.0, val)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return False, 0.0
         return False, 0.0
 

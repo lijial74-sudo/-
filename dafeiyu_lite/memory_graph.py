@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
+from functools import lru_cache
 from typing import Iterable, Sequence
 
 from .memory_cues import clean_tags
@@ -32,18 +33,25 @@ _ENTITY_STOPWORDS = frozenset({
 })
 
 
+_ENTITY_SEP_RE = re.compile(r"[\s·•\-_]+")
+_ENTITY_STRIP_CHARS = "，。！？；：、,.!?;:()（）[]【】《》「」\"'"
+
+
+@lru_cache(maxsize=4096)
 def normalize_entity(raw: str) -> str:
     """规范化实体键名（去首尾标点/空白、统一小写，过滤泛词与无效纯数字）。"""
-    text = re.sub(r"[\s·•\-_]+", " ", (raw or "").strip()).strip("，。！？；：、,.!?;:()（）[]【】《》「」\"'")
+    if not raw:
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    text = _ENTITY_SEP_RE.sub(" ", text).strip(_ENTITY_STRIP_CHARS)
     if not text:
         return ""
     cf = text.casefold()
-    if cf in _ENTITY_STOPWORDS or cf.isdigit():
-        return ""
     if len(cf) < 2 or len(cf) > 24:
         return ""
-    # 过滤纯 1~2 位无意义英文
-    if cf.isascii() and len(cf) < 2:
+    if cf in _ENTITY_STOPWORDS or cf.isdigit():
         return ""
     return cf
 
@@ -122,9 +130,13 @@ def expand_graph_ppr(
     ent_to_mems: dict[str, list[tuple[int, float]]] = defaultdict(list)
     mem_to_ents: dict[int, list[tuple[str, float]]] = defaultdict(list)
 
+    norm_cache: dict[str, str] = {}
     for raw_mid, raw_ent, raw_w in edges:
         mid = int(raw_mid)
-        ent = normalize_entity(raw_ent)
+        ent = norm_cache.get(raw_ent)
+        if ent is None:
+            ent = normalize_entity(raw_ent)
+            norm_cache[raw_ent] = ent
         if not ent:
             continue
         w = max(0.1, float(raw_w or 0.5))
@@ -134,22 +146,22 @@ def expand_graph_ppr(
     if not ent_to_mems:
         return []
 
-    def _hub_penalty(ent: str) -> float:
-        deg = len(ent_to_mems.get(ent, ()))
-        if deg <= 0:
-            return 0.0
-        # 超过全库绝大多数记忆都挂载的泛实体大幅降权，防止噪声爆炸
-        return 1.0 / math.sqrt(float(deg))
-
+    # 超过全库绝大多数记忆都挂载的泛实体按 1/sqrt(deg) 降权，按度缓存避免重复开方
+    deg_penalty: dict[int, float] = {}
     mem_scores: dict[int, float] = defaultdict(float)
 
     # 1 跳：查询实体直接激活记忆
-    q_ents = [e for e in (normalize_entity(x) for x in query_entities) if e and e in ent_to_mems]
+    q_ents = [e for e in (norm_cache.get(x) or normalize_entity(x) for x in query_entities) if e and e in ent_to_mems]
     hop1_mems: dict[int, float] = defaultdict(float)
     for ent in q_ents:
-        pen = _hub_penalty(ent)
-        for mid, w in ent_to_mems[ent]:
-            if mid in exclude:
+        mems = ent_to_mems[ent]
+        deg = len(mems)
+        pen = deg_penalty.get(deg)
+        if pen is None:
+            pen = 1.0 / math.sqrt(deg)
+            deg_penalty[deg] = pen
+        for mid, w in mems:
+            if exclude and mid in exclude:
                 continue
             score = w * pen
             mem_scores[mid] += score
@@ -175,12 +187,20 @@ def expand_graph_ppr(
                 ent_energy[ent] += m_energy * (w / norm)
 
         for ent, e_energy in ent_energy.items():
-            pen = _hub_penalty(ent)
-            for mid, w in ent_to_mems.get(ent, ()):
-                if mid in exclude:
+            mems = ent_to_mems.get(ent)
+            if not mems:
+                continue
+            deg = len(mems)
+            pen = deg_penalty.get(deg)
+            if pen is None:
+                pen = 1.0 / math.sqrt(deg)
+                deg_penalty[deg] = pen
+            base = damping * e_energy
+            for mid, w in mems:
+                if exclude and mid in exclude:
                     continue
                 # 对纯 2 跳新发现记忆按阻尼系数累加能量，形成顺藤摸瓜激活
-                mem_scores[mid] += damping * e_energy * w * pen
+                mem_scores[mid] += base * w * pen
 
     ranked = sorted(mem_scores.items(), key=lambda kv: (-kv[1], kv[0]))
     return [(mid, round(sc, 6)) for mid, sc in ranked[: max(1, int(max_results))] if sc > 0.0]
