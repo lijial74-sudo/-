@@ -1708,15 +1708,23 @@ class WebUIServer:
         push_to_github = body.get("push_to_github", False)
         if type(push_to_github) is not bool:
             return web.json_response({"ok": False, "error": "推送参数无效"}, status=400)
+        sync_remote_to_local = body.get("sync_remote_to_local", False)
+        if type(sync_remote_to_local) is not bool:
+            return web.json_response({"ok": False, "error": "本地优先同步参数无效"}, status=400)
         conflict_strategy = body.get("conflict_strategy", "abort")
-        if not isinstance(conflict_strategy, str) or conflict_strategy not in ("abort", "ai_merge", "prefer_upstream"):
+        if not isinstance(conflict_strategy, str) or conflict_strategy not in ("abort", "ai_merge", "prefer_upstream", "prefer_local"):
             return web.json_response({"ok": False, "error": "冲突处理策略无效"}, status=400)
+        if sync_remote_to_local and (prefer_upstream or conflict_strategy == "prefer_upstream"):
+            return web.json_response({"ok": False, "error": "不能同时选择远端优先与本地优先"}, status=400)
+        if conflict_strategy == "prefer_local" and not (push_to_github or sync_remote_to_local):
+            return web.json_response({"ok": False, "error": "本地优先策略必须配合同步推送至远端使用"}, status=400)
         res = self.hub.trigger_self_update(
             apply_deploy=body["apply_deploy"],
             expected_sha=body["expected_sha"],
             prefer_upstream_on_conflict=prefer_upstream,
             conflict_strategy=conflict_strategy,
             push_to_github=push_to_github,
+            sync_remote_to_local=sync_remote_to_local,
         )
         return web.json_response(res, status=200 if res.get("ok") else 409)
 

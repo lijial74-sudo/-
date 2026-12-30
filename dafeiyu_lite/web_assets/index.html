@@ -2478,8 +2478,8 @@
             <summary>同步设置</summary>
             <form id="updater-form" autocomplete="off">
               <fieldset id="updater-fields" disabled>
-                <label class="field">GitHub 仓库
-                  <input class="input" id="updater-repo" placeholder="owner/repo" spellcheck="false" required>
+                <label class="field">GitHub 仓库（默认主仓库：lijial74-sudo/-）
+                  <input class="input" id="updater-repo" placeholder="https://github.com/lijial74-sudo/-.git" spellcheck="false" required>
                 </label>
                 <label class="field">分支
                   <input class="input" id="updater-branch" required maxlength="100" spellcheck="false">
@@ -2503,7 +2503,7 @@
                 </label>
                 <div class="updater-wide">
                   <label class="mem-pin-check" id="updater-clear-wrap" hidden><input type="checkbox" id="updater-clear">清除已保存的凭据</label>
-                  <p class="card-desc">请只绑定可信仓库。验证会在本机运行仓库中的测试代码。自动部署需要单元测试、Node.js 和独立的重启恢复服务。发生冲突时暂停，保留当前代码。</p>
+                  <p class="card-desc">默认主仓库为 https://github.com/lijial74-sudo/-.git（main 分支）。请只绑定可信仓库。验证会在本机运行仓库中的测试代码。自动部署需要单元测试、Node.js 和独立的重启恢复服务。同版本代码不一致时可选择以本地优先同步远端；发生冲突时暂停，保留当前代码。</p>
                 </div>
                 <div class="updater-wide updater-actions-row">
                   <button class="btn btn-primary" type="submit">保存同步设置</button>

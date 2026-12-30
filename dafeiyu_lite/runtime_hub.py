@@ -766,11 +766,42 @@ class RuntimeHub:
         prefer_upstream_on_conflict: bool = False,
         conflict_strategy: str = "abort",
         push_to_github: bool = False,
+        sync_remote_to_local: bool = False,
     ) -> dict:
         settings = self._updater_settings()
         if not settings.enabled:
             return {"ok": False, "error": "请先开启 GitHub 仓库同步"}
         snap = self.self_updater.get_snapshot(settings)
+        local_priority_sync = bool(
+            sync_remote_to_local or (conflict_strategy == "prefer_local" and push_to_github)
+        )
+        if local_priority_sync:
+            if snap["status"] in ("restart_failed", "rollback_failed"):
+                return {"ok": False, "error": "上次重启或回滚异常，请先恢复服务状态后再同步到远端"}
+            if snap.get("version_relation") not in ("same", "local_newer"):
+                return {"ok": False, "error": "仅在本地版本与远端一致（或高于远端）时，才可将远端同步为本地代码"}
+            has_diff = bool(
+                snap.get("remote_diff_count")
+                or snap.get("remote_diff_files")
+                or snap.get("local_changed_files")
+                or snap.get("ahead_count")
+                or snap.get("behind_count")
+            )
+            if not expected_sha or expected_sha != snap["last_remote_sha"] or not has_diff:
+                return {"ok": False, "error": "更新目标已变化或本地与远端无代码差异，请重新检查"}
+            if not settings.github_token and not self.self_updater.allow_local_repos:
+                return {"ok": False, "error": "同步到 GitHub 需要先在「同步设置」填写具备写入权限的 GitHub Token"}
+            res = self.self_updater.start_background_update(
+                settings,
+                apply_deploy=apply_deploy,
+                trigger="webui",
+                expected_sha=expected_sha,
+                prefer_upstream_on_conflict=False,
+                conflict_strategy="prefer_local",
+                push_to_github=True,
+                sync_remote_to_local=True,
+            )
+            return {**res, "status": self.get_self_updater_status()}
         if snap["restart_pending"]:
             return {"ok": False, "error": "上次部署尚未完成重启，请检查服务状态后再同步"}
         if snap.get("version_block") and not (push_to_github and snap.get("outbound_only")):
@@ -788,6 +819,7 @@ class RuntimeHub:
             prefer_upstream_on_conflict=bool(prefer_upstream_on_conflict),
             conflict_strategy=conflict_strategy,
             push_to_github=bool(push_to_github),
+            sync_remote_to_local=False,
         )
         return {**res, "status": self.get_self_updater_status()}
 

@@ -7149,6 +7149,42 @@ input[type=checkbox],input[type=radio],input[type=range] { accent-color: var(--a
   margin-top: 2px;
 }
 
+.updater-local-priority-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid rgba(46, 111, 179, 0.3);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.updater-local-priority-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.updater-local-priority-title {
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+
+.updater-local-priority-desc {
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.updater-local-priority-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+}
+
 .updater-actions-row {
   display: flex;
   flex-wrap: wrap;

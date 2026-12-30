@@ -21,6 +21,9 @@ from dafeiyu_lite.runtime_hub import RuntimeHub
 from dafeiyu_lite.webui import WebUIServer
 from dafeiyu_lite.integrations.plugins import PluginError
 from dafeiyu_lite.self_updater import (
+    DEFAULT_BRANCH,
+    DEFAULT_REPO_SLUG,
+    DEFAULT_REPO_URL,
     SelfUpdateError,
     SelfUpdater,
     UpdateSettings,
@@ -109,6 +112,14 @@ def _init_sample_upstream_and_live(base_tmp: Path) -> tuple[Path, Path, Path]:
 
 class SelfUpdaterUnitTests(unittest.TestCase):
     def test_normalize_repo_and_branch_and_protection(self) -> None:
+        self.assertEqual(DEFAULT_REPO_URL, "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(DEFAULT_REPO_SLUG, "lijial74-sudo/-")
+        self.assertEqual(DEFAULT_BRANCH, "main")
+        default_settings = UpdateSettings()
+        self.assertEqual(default_settings.repo_url, "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(default_settings.public_config()["repo_url"], "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(UpdateSettings.from_config({}).repo_url, "https://github.com/lijial74-sudo/-.git")
+
         url_def, slug_def = normalize_repo_url("")
         self.assertEqual(url_def, "https://github.com/lijial74-sudo/-.git")
         self.assertEqual(slug_def, "lijial74-sudo/-")
@@ -748,6 +759,256 @@ class SelfUpdaterUnitTests(unittest.TestCase):
             with self.assertRaises(SelfUpdateError):
                 updater._create_live_backup()
 
+    def test_same_version_local_priority_sync_linear_verified_and_protects_secrets(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dfy-upd-samever-local-") as td:
+            base = Path(td)
+            bare, author, live = _init_sample_upstream_and_live(base)
+
+            # 将本地和远端统一设置为同一版本 v0.55.3，且远端包含非受管文件 .gitignore
+            _write_lf(author / "VERSION", "0.55.3\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "0.55.3"\n')
+            _write_lf(author / ".gitignore", "__pycache__/\n.env\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "chore: align v0.55.3"], author)
+            _git(["push", "origin", "main"], author)
+            remote_head_before = _git(["rev-parse", "HEAD"], author)
+
+            _write_lf(live / "VERSION", "0.55.3\n")
+            _write_lf(live / "dafeiyu_lite" / "__init__.py", '__version__ = "0.55.3"\n')
+            # 本地在同一版本下修改了受管代码并新增受管模块，同时存在未跟踪私密文件
+            _write_lf(
+                live / "dafeiyu_lite" / "feature_mod.py",
+                "def greet():\n    return 'hello local priority v0.55.3'\n",
+            )
+            _write_lf(live / "dafeiyu_lite" / "local_only_mod.py", "FLAG = 'local_priority'\n")
+            _write_lf(live / "private_untracked_notes.txt", "DO_NOT_PUSH_PRIVATE_NOTES\n")
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), branch="main", auto_restart=False, run_unit_tests=True)
+
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["version_relation"], "same")
+            self.assertTrue(chk["same_version_code_diff"])
+            self.assertTrue(chk["local_priority_sync_available"])
+            self.assertIn("同版本号本地代码优先级更高", chk["same_version_summary"])
+            self.assertIn("dafeiyu_lite/feature_mod.py", chk["remote_diff_files"])
+            self.assertIn("dafeiyu_lite/local_only_mod.py", chk["remote_diff_files"])
+
+            snap = updater.get_snapshot(settings)
+            self.assertTrue(snap["same_version_code_diff"])
+            self.assertTrue(snap["local_priority_sync_available"])
+            self.assertEqual(snap["primary_repo_url"], "https://github.com/lijial74-sudo/-.git")
+
+            # 校验门禁失败时必须拦截推送，远端保持不变
+            _write_lf(live / "dafeiyu_lite" / "broken_tmp.py", "def broken(:\n")
+            bad = asyncio.run(
+                updater.run_update(settings, apply_deploy=True, trigger="webui", sync_remote_to_local=True)
+            )
+            self.assertFalse(bad["ok"])
+            self.assertIn("门禁校验未通过", bad["error"])
+            self.assertEqual(_git(["rev-parse", "refs/heads/main"], bare), remote_head_before)
+            (live / "dafeiyu_lite" / "broken_tmp.py").unlink()
+
+            # 定时任务不允许自动覆盖远端
+            sched = asyncio.run(
+                updater.run_update(settings, apply_deploy=True, trigger="auto_schedule", sync_remote_to_local=True)
+            )
+            self.assertFalse(sched["ok"])
+            self.assertIn("定时任务", sched["error"])
+
+            # 正常显式本地优先同步：跑完门禁、在远端 HEAD 之上线性提交（不 force-push）
+            res = asyncio.run(
+                updater.run_update(
+                    settings,
+                    apply_deploy=True,
+                    trigger="webui",
+                    expected_sha=remote_head_before,
+                    sync_remote_to_local=True,
+                )
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["pushed"])
+            self.assertFalse(res["deployed"])
+            self.assertEqual(res["merge_mode"], "local_priority_sync")
+            self.assertTrue(res["verify"]["ok"])
+            self.assertIn("dafeiyu_lite/feature_mod.py", res["pushed_files"])
+            self.assertIn("dafeiyu_lite/local_only_mod.py", res["pushed_files"])
+
+            # 验证远端历史线性演进（旧 HEAD 必须是新 HEAD 的直接祖先）
+            _git(["pull", "origin", "main"], author)
+            remote_head_after = _git(["rev-parse", "HEAD"], author)
+            self.assertNotEqual(remote_head_after, remote_head_before)
+            self.assertEqual(_git(["rev-parse", "HEAD^"], author), remote_head_before)
+            self.assertIn(
+                "hello local priority v0.55.3",
+                (author / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"),
+            )
+            self.assertTrue((author / "dafeiyu_lite" / "local_only_mod.py").is_file())
+            self.assertTrue((author / ".gitignore").is_file())
+            # 受保护资产与未跟踪私密文件绝不泄露至远端
+            self.assertFalse((author / ".env").exists())
+            self.assertFalse((author / "runtime").exists())
+            self.assertFalse((author / "data" / "persona_v2.md").exists())
+            self.assertFalse((author / "data" / "stickers").exists())
+            self.assertFalse((author / "private_untracked_notes.txt").exists())
+
+            # 同步后重新检查应完全一致
+            chk_after = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk_after["ok"], chk_after)
+            self.assertFalse(chk_after["same_version_code_diff"])
+            self.assertFalse(chk_after["local_priority_sync_available"])
+            self.assertEqual(chk_after["remote_diff_count"], 0)
+
+    def test_same_version_diverged_conflict_normal_merge_protects_and_local_priority_syncs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dfy-upd-samever-div-") as td:
+            base = Path(td)
+            bare, author, live = _init_sample_upstream_and_live(base)
+
+            # 基线同版本 v0.55.3
+            _write_lf(author / "VERSION", "0.55.3\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "0.55.3"\n')
+            _write_lf(author / ".gitignore", "__pycache__/\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "chore: base v0.55.3"], author)
+            _git(["push", "origin", "main"], author)
+
+            _write_lf(live / "VERSION", "0.55.3\n")
+            _write_lf(live / "dafeiyu_lite" / "__init__.py", '__version__ = "0.55.3"\n')
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), branch="main", auto_restart=False, run_unit_tests=True)
+            self.assertTrue(asyncio.run(updater.check_updates(settings))["ok"])
+
+            # 同版本下：远端与本地同时修改同一文件的同一行，且远端多了一个受管文件 remote_extra.py
+            _write_lf(
+                author / "dafeiyu_lite" / "feature_mod.py",
+                "def greet():\n    return 'remote same-version conflicting edit'\n",
+            )
+            _write_lf(author / "dafeiyu_lite" / "remote_extra.py", "EXTRA = 'remote_only'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "fix: remote same-version patch"], author)
+            _git(["push", "origin", "main"], author)
+            remote_head_before = _git(["rev-parse", "HEAD"], author)
+
+            _write_lf(
+                live / "dafeiyu_lite" / "feature_mod.py",
+                "def greet():\n    return 'local same-version authoritative edit'\n",
+            )
+
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["version_relation"], "same")
+            self.assertGreater(chk["behind_count"], 0)
+            self.assertGreater(chk["ahead_count"], 0)
+            self.assertTrue(chk["same_version_code_diff"])
+            self.assertTrue(chk["local_priority_sync_available"])
+
+            # 1) 默认三路合并必须保护冲突并停止，给出 can_sync_remote_to_local 指引
+            blocked = asyncio.run(updater.run_update(settings, apply_deploy=True, trigger="webui"))
+            self.assertFalse(blocked["ok"])
+            self.assertIn("冲突", blocked["error"])
+            tb = updater.get_snapshot(settings)["last_troubleshoot"]
+            self.assertEqual(tb.get("code"), "conflict")
+            self.assertTrue(tb.get("can_sync_remote_to_local"))
+            self.assertIn(
+                "local same-version authoritative edit",
+                (live / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"),
+            )
+
+            # 2) 显式选择同版本本地优先同步：以本地受管文件为准，在远端 HEAD 之上线性提交，不 force-push
+            synced = asyncio.run(
+                updater.run_update(
+                    settings,
+                    apply_deploy=True,
+                    trigger="webui",
+                    expected_sha=remote_head_before,
+                    conflict_strategy="prefer_local",
+                    push_to_github=True,
+                )
+            )
+            self.assertTrue(synced["ok"], synced)
+            self.assertTrue(synced["pushed"])
+            self.assertFalse(synced["deployed"])
+            self.assertEqual(synced["merge_mode"], "local_priority_sync")
+
+            _git(["pull", "origin", "main"], author)
+            self.assertEqual(_git(["rev-parse", "HEAD^"], author), remote_head_before)
+            self.assertIn(
+                "local same-version authoritative edit",
+                (author / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"),
+            )
+            self.assertFalse((author / "dafeiyu_lite" / "remote_extra.py").exists())
+            self.assertTrue((author / ".gitignore").is_file())
+            self.assertEqual(
+                (author / "dafeiyu_lite" / "web_auth.py").read_text(encoding="utf-8").strip(),
+                "AUTH_REV = 'live_custom_auth'",
+            )
+
+            # 3) 若远端版本严格高于本地，禁止本地优先覆盖高版本远端
+            _write_lf(author / "VERSION", "0.55.4\n")
+            _write_lf(author / "dafeiyu_lite" / "__init__.py", '__version__ = "0.55.4"\n')
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "chore: bump v0.55.4"], author)
+            _git(["push", "origin", "main"], author)
+            higher_sha = _git(["rev-parse", "HEAD"], author)
+
+            chk_higher = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk_higher["ok"], chk_higher)
+            self.assertEqual(chk_higher["version_relation"], "remote_newer")
+            self.assertFalse(chk_higher["same_version_code_diff"])
+            self.assertFalse(chk_higher["local_priority_sync_available"])
+            deny = asyncio.run(
+                updater.run_update(
+                    settings,
+                    apply_deploy=True,
+                    trigger="webui",
+                    expected_sha=higher_sha,
+                    sync_remote_to_local=True,
+                )
+            )
+            self.assertFalse(deny["ok"])
+            self.assertIn("高于当前本地版本", deny["error"])
+
+    def test_same_version_remote_ahead_only_still_offers_local_priority_sync(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dfy-upd-samever-behind-") as td:
+            base = Path(td)
+            bare, author, live = _init_sample_upstream_and_live(base)
+
+            updater = SelfUpdater(app_root=live, runtime_dir=live / "runtime", allow_local_repos=True)
+            settings = UpdateSettings(repo_url=str(bare), branch="main", auto_restart=False, run_unit_tests=True)
+            self.assertTrue(asyncio.run(updater.check_updates(settings))["ok"])
+
+            # 远端同版本 v1.0.0 推了新提交（本地未修改，仅 behind > 0）
+            _write_lf(author / "dafeiyu_lite" / "feature_mod.py", "def greet():\n    return 'remote v1 patch'\n")
+            _git(["add", "-A"], author)
+            _git(["commit", "-m", "fix: remote same-version patch"], author)
+            _git(["push", "origin", "main"], author)
+            remote_head = _git(["rev-parse", "HEAD"], author)
+
+            chk = asyncio.run(updater.check_updates(settings))
+            self.assertTrue(chk["ok"], chk)
+            self.assertEqual(chk["behind_count"], 1)
+            self.assertEqual(chk["ahead_count"], 0)
+            self.assertTrue(chk["same_version_code_diff"])
+            self.assertTrue(chk["local_priority_sync_available"])
+            self.assertIn("dafeiyu_lite/feature_mod.py", chk["remote_diff_files"])
+
+            synced = asyncio.run(
+                updater.run_update(
+                    settings,
+                    apply_deploy=True,
+                    trigger="webui",
+                    expected_sha=remote_head,
+                    sync_remote_to_local=True,
+                )
+            )
+            self.assertTrue(synced["ok"], synced)
+            self.assertTrue(synced["pushed"])
+            _git(["pull", "origin", "main"], author)
+            self.assertEqual(_git(["rev-parse", "HEAD^"], author), remote_head)
+            self.assertIn("hello v1", (author / "dafeiyu_lite" / "feature_mod.py").read_text(encoding="utf-8"))
+
 
 class BuiltinUpdaterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -819,10 +1080,73 @@ class BuiltinUpdaterTests(unittest.IsolatedAsyncioTestCase):
                 (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","conflict_strategy":"invalid"})).status,
                 400,
             )
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","sync_remote_to_local":"yes"})).status,
+                400,
+            )
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","sync_remote_to_local":True,"prefer_upstream_on_conflict":True})).status,
+                400,
+            )
+            self.assertEqual(
+                (await client.post(route+"run", json={"apply_deploy":True,"expected_sha":"a","conflict_strategy":"prefer_local"})).status,
+                400,
+            )
             self.assertFalse((await (await client.post(route+"check")).json())["ok"])
             resp = await client.post(route+"settings", json={"enabled":True, "sync_mode":"manual"})
             self.assertTrue((await resp.json())["status"]["enabled"])
             self.assertFalse(await hub._maybe_auto_check_repo_update(now_ts=5000))
+
+    async def test_primary_repo_default_and_restart_pending_local_priority_sync_guard(self):
+        hub = self.make_hub()
+        status = hub.get_self_updater_status()
+        self.assertEqual(status["settings"]["repo_url"], "https://github.com/lijial74-sudo/-.git")
+        self.assertEqual(status["settings"]["branch"], "main")
+        self.assertTrue(status["is_primary_repo"])
+
+        # 模拟刚部署完尚未重启（last_deployed_at > _started_at），同版本存在受管文件差异
+        updater = hub.self_updater
+        updater.allow_local_repos = True
+        updater._state.update(
+            status="local_ahead",
+            last_remote_sha="abc12345" * 5,
+            remote_version=status["local_version"],
+            last_deployed_at=updater._started_at + 10.0,
+            ahead_count=1,
+            behind_count=1,
+            local_changed_files=["dafeiyu_lite/bot.py"],
+            remote_diff_files=["dafeiyu_lite/bot.py"],
+            remote_diff_count=1,
+        )
+        snap = hub.get_self_updater_status()
+        self.assertTrue(snap["restart_pending"])
+        self.assertTrue(snap["same_version_code_diff"])
+        self.assertTrue(snap["local_priority_sync_available"])
+
+        # 入站部署仍被 restart_pending 严格拦截
+        blocked_inbound = hub.trigger_self_update(
+            apply_deploy=True, expected_sha="abc12345" * 5,
+        )
+        self.assertFalse(blocked_inbound["ok"])
+        self.assertIn("尚未完成重启", blocked_inbound["error"])
+
+        # 显式同版本本地优先出站同步在非异常状态允许发起
+        with patch.object(updater, "start_background_update", return_value={"ok": True, "started": True}) as start:
+            ok_sync = hub.trigger_self_update(
+                apply_deploy=True, expected_sha="abc12345" * 5, sync_remote_to_local=True,
+            )
+            self.assertTrue(ok_sync["ok"], ok_sync)
+            self.assertTrue(start.call_args.kwargs["sync_remote_to_local"])
+            self.assertTrue(start.call_args.kwargs["push_to_github"])
+            self.assertEqual(start.call_args.kwargs["conflict_strategy"], "prefer_local")
+
+        # 若处于 restart_failed / rollback_failed 异常态，连本地优先同步也必须拦截
+        updater._state["status"] = "restart_failed"
+        blocked_failed = hub.trigger_self_update(
+            apply_deploy=True, expected_sha="abc12345" * 5, sync_remote_to_local=True,
+        )
+        self.assertFalse(blocked_failed["ok"])
+        self.assertIn("异常", blocked_failed["error"])
 
     async def test_schedule_respects_idle_mode_and_restart_checks(self):
         hub = self.make_hub()

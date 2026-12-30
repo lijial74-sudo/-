@@ -6699,13 +6699,22 @@ function renderSelfUpdaterPanel(snap) {
   const behind = Number(snap.behind_count || 0);
   const ahead = Number(snap.ahead_count || 0);
   const localFiles = Array.isArray(snap.local_changed_files) ? snap.local_changed_files : [];
+  const diffFiles = Array.isArray(snap.remote_diff_files) && snap.remote_diff_files.length
+    ? snap.remote_diff_files : localFiles;
+  const diffCount = Number(snap.remote_diff_count || diffFiles.length || 0);
+  const sameVersionDiff = Boolean(snap.same_version_code_diff && !snap.version_block);
   const statusMap = {
     idle: ['待检查', ''],
     checking: ['检查中…', 'gemini'],
     up_to_date: ['已是最新', 'ok'],
-    local_ahead: [`本地领先 ${localFiles.length || ahead} 项`, 'warn'],
+    local_ahead: [sameVersionDiff ? `同版本本地优先（${diffCount || ahead} 项）` : `本地领先 ${localFiles.length || ahead} 项`, 'warn'],
     version_blocked: [snap.version_block?.includes('低于') ? '无法反向更新' : '版本不可用', 'warn'],
-    update_available: [ahead > 0 ? `双向待合并（↑${localFiles.length || ahead} / ↓${behind}）` : `有 ${behind} 条新提交`, 'warn'],
+    update_available: [
+      sameVersionDiff
+        ? `同版本代码不一致（${diffCount || behind} 项）`
+        : (ahead > 0 ? `双向待合并（↑${localFiles.length || ahead} / ↓${behind}）` : `有 ${behind} 条新提交`),
+      'warn',
+    ],
     running: ['自动合并中…', 'gemini'],
     pushing: ['推送至 GitHub 中…', 'gemini'],
     ready_to_deploy: ['已预合并待部署', 'gemini'],
@@ -6721,10 +6730,17 @@ function renderSelfUpdaterPanel(snap) {
   const disabled = running || !snap.enabled || !snap.git_available;
   const canDeploy = !disabled && !snap.version_block && !snap.restart_pending && behind > 0 && !!snap.last_remote_sha;
   const canPush = !disabled && (!snap.version_block || snap.outbound_only) && !snap.restart_pending && ahead > 0 && !!snap.last_remote_sha;
-  const reason = snap.restart_pending && !running ? '请先完成服务重启并确认运行状态，再继续部署。'
+  const canLocalPrioritySync = !disabled && Boolean(snap.local_priority_sync_available) && !!snap.last_remote_sha;
+  const reason = snap.restart_pending && !running
+    ? (canLocalPrioritySync
+      ? '上次部署尚未完成重启，入站部署已暂停；若确认当前本地代码正确，仍可按同版本本地优先校验并将远端同步为本地代码。'
+      : '请先完成服务重启并确认运行状态，再继续部署。')
     : snap.enabled && snap.sync_mode === 'auto' ? snap.auto_deploy_blocker : '';
   const repoLabel = snap.configured_repo_slug || snap.repo_slug || snap.configured_repo_url || snap.repo_url || 'lijial74-sudo/-';
   const branchLabel = snap.configured_branch || snap.branch || 'main';
+  const isPrimaryRepo = Boolean(
+    snap.is_primary_repo ?? (repoLabel === 'lijial74-sudo/-' && branchLabel === 'main')
+  );
   const localVer = snap.local_version || '--';
   const remoteVer = snap.remote_version || '';
   const stageText = !snap.enabled ? '同步已暂停' : (snap.stage_message || '可以检查更新');
@@ -6776,9 +6792,10 @@ function renderSelfUpdaterPanel(snap) {
           ${tbSteps.map((s) => `<li>${esc(s)}</li>`).join('')}
         </ol>
       ` : ''}
-      ${(tb.can_reset_staging || ((tb.can_ai_merge || tb.can_align_upstream) && canDeploy)) ? `
+      ${(tb.can_reset_staging || (tb.can_sync_remote_to_local && canLocalPrioritySync) || ((tb.can_ai_merge || tb.can_align_upstream) && canDeploy)) ? `
         <div class="updater-troubleshoot-actions">
           ${tb.can_reset_staging ? `<button type="button" class="btn btn-secondary btn-sm" data-updater-action="reset-staging" ${disabled ? 'disabled' : ''}>重置更新缓存并重检</button>` : ''}
+          ${(tb.can_sync_remote_to_local && canLocalPrioritySync) ? `<button type="button" class="btn btn-primary btn-sm" data-updater-action="sync-remote-to-local" ${disabled ? 'disabled' : ''}>按同版本本地优先同步远端</button>` : ''}
           ${(tb.can_ai_merge && canDeploy) ? `<button type="button" class="btn btn-primary btn-sm" data-updater-action="deploy-ai-merge" ${disabled ? 'disabled' : ''}>AI 融合本地与远端并部署</button>` : ''}
           ${(tb.can_ai_merge && canDeploy && snap.settings?.token_configured) ? `<button type="button" class="btn btn-secondary btn-sm" data-updater-action="deploy-ai-merge-push" ${disabled ? 'disabled' : ''}>AI 融合并推回 GitHub</button>` : ''}
           ${(tb.can_align_upstream && canDeploy) ? `<button type="button" class="btn btn-danger btn-sm" data-updater-action="deploy-align-upstream" ${disabled ? 'disabled' : ''}>以远端为准覆盖冲突并部署</button>` : ''}
@@ -6791,7 +6808,25 @@ function renderSelfUpdaterPanel(snap) {
     <div class="updater-hint">启用方法：在服务器执行 <code>sudo bash deploy/install.sh</code> 即可安装并启用 <code>dafeiyu-lite-update.path</code>；当前仍可手动点击「验证并部署」并在同步后手动重启服务。</div>
   ` : '';
 
-  const localAheadHtml = localFiles.length ? `
+  const sameVersionCardHtml = sameVersionDiff ? `
+    <div class="updater-local-priority-card">
+      <div class="updater-local-priority-head">
+        <div class="updater-local-priority-title">同版本代码不一致 · 本地代码优先级更高（v${esc(localVer)}）</div>
+        <span class="badge warn tabular">${diffCount} 个受管文件差异</span>
+      </div>
+      <div class="updater-local-priority-desc">${esc(snap.same_version_summary || `当前与远端版本号均为 v${localVer}，但受管代码存在差异。同版本号以本地代码优先，可选择通过门禁校验后在远端最新提交之上线性同步为本地代码（不改写历史、不上传密钥与运行数据）。`)}</div>
+      ${diffFiles.length ? `
+        <div class="updater-troubleshoot-files">
+          ${diffFiles.slice(0, 10).map((f) => `<code class="updater-file-chip">${esc(f)}</code>`).join('')}
+        </div>
+      ` : ''}
+      <div class="updater-local-priority-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-updater-action="sync-remote-to-local" ${canLocalPrioritySync ? '' : 'disabled'}>将远端仓库同步为本地代码</button>
+      </div>
+    </div>
+  ` : '';
+
+  const localAheadHtml = !sameVersionDiff && localFiles.length ? `
     <div class="updater-subblock">
       <div class="updater-subhead">本地未推送改动（${localFiles.length} 个受管文件）</div>
       <div class="updater-troubleshoot-files">
@@ -6845,7 +6880,7 @@ function renderSelfUpdaterPanel(snap) {
       <span class="badge ${stCls}">${esc(stLabel)}</span>
     </div>
     <div class="updater-status-grid tabular">
-      <div class="updater-kv"><span>绑定仓库</span><strong>${esc(repoLabel)} (${esc(branchLabel)})</strong></div>
+      <div class="updater-kv"><span>绑定仓库</span><strong>${esc(repoLabel)} (${esc(branchLabel)})${isPrimaryRepo ? ' · 主仓库' : ''}</strong></div>
       <div class="updater-kv"><span>版本对照</span><strong>v${esc(localVer)}${remoteVer ? ` → v${esc(remoteVer)}` : ''}${remoteSha ? ` (${esc(remoteSha)})` : ''}</strong></div>
       <div class="updater-kv"><span>上次检查</span><strong>${esc(formatUpdaterTs(snap.last_checked_at))}</strong></div>
       <div class="updater-kv"><span>环境依赖</span><strong>${snap.git_available ? 'git 正常' : '缺少 git'} · ${snap.node_available ? 'node 正常' : '无 node'}</strong></div>
@@ -6853,6 +6888,7 @@ function renderSelfUpdaterPanel(snap) {
     <div class="updater-stage-bar ${running ? 'is-running' : (snap.last_error || snap.version_block ? 'is-error' : '')}">
       <span>${esc(stageText)}</span>
     </div>
+    ${sameVersionCardHtml}
     ${reason ? `<div class="updater-hint">${esc(reason)}</div>` : ''}
     ${recoveryTipHtml}
     ${snap.skipped_sha && snap.skipped_sha === snap.last_remote_sha ? '<div class="updater-hint">已回滚此提交，不会再次自动部署。</div>' : ''}
@@ -6907,6 +6943,8 @@ async function handleSelfUpdaterAction(action, btnEl) {
       if (res.status) renderSelfUpdaterPanel(res.status);
       if (res.version_block) {
         showToast(res.version_block, 'err');
+      } else if (res.same_version_code_diff) {
+        showToast(`同版本 v${res.local_version || '?'} 代码不一致（${res.remote_diff_count || 0} 个受管文件差异），可选择将远端同步为本地代码`, 'info');
       } else if (res.has_update) {
         showToast(`基线已重置，检测到 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
       } else {
@@ -6920,6 +6958,8 @@ async function handleSelfUpdaterAction(action, btnEl) {
       if (res.status) renderSelfUpdaterPanel(res.status);
       if (res.version_block) {
         showToast(res.version_block, 'err');
+      } else if (res.same_version_code_diff) {
+        showToast(`同版本 v${res.local_version || '?'} 代码不一致（${res.remote_diff_count || 0} 个受管文件差异），可选择将远端同步为本地代码`, 'info');
       } else if (res.has_update) {
         showToast(`发现 ${res.behind_count} 条新提交（远端 v${res.remote_version || '?'}）`, 'ok');
       } else {
@@ -6930,15 +6970,26 @@ async function handleSelfUpdaterAction(action, btnEl) {
     const target = updaterSnapshot.last_remote_sha;
     const alignUpstream = action === 'deploy-align-upstream';
     const aiMerge = action === 'deploy-ai-merge' || action === 'deploy-ai-merge-push';
-    const pushToGithub = action === 'merge-and-push' || action === 'deploy-ai-merge-push';
+    const syncRemoteToLocal = action === 'sync-remote-to-local';
+    const pushToGithub = action === 'merge-and-push' || action === 'deploy-ai-merge-push' || syncRemoteToLocal;
     const applyDeploy = action === 'deploy' || alignUpstream || aiMerge || pushToGithub;
     if (pushToGithub && !updaterSnapshot.settings?.token_configured) {
-      showToast('推送到 GitHub 需要先在下方「同步设置」填写具备写入权限的 GitHub Token 并保存', 'warn');
+      showToast('同步推送到 GitHub 需要先在下方「同步设置」填写具备写入权限的 GitHub Token 并保存', 'warn');
       const detailsEl = $('updater-form')?.closest('details');
       if (detailsEl) detailsEl.open = true;
       return;
     }
-    if (alignUpstream) {
+    if (syncRemoteToLocal) {
+      const localVer = updaterSnapshot.local_version || '?';
+      const branch = updaterSnapshot.configured_branch || updaterSnapshot.branch || 'main';
+      const diffCnt = Number(updaterSnapshot.remote_diff_count || updaterSnapshot.remote_diff_files?.length || updaterSnapshot.local_changed_files?.length || 0);
+      const ok = await askConfirm({
+        title: `将远端仓库（${branch}）同步为本地代码（v${localVer}）？`,
+        desc: `当前本地与远端版本号一致（v${localVer}），共有 ${diffCnt} 个受管文件存在差异。同版本号以本地代码优先：系统将在远端最新提交之上生成一条线性提交（绝不 force-push 改写历史），并通过语法、前端 CSP、单元测试与隐私边界门禁后再推送至仓库；绝不会修改当前运行目录，也不会上传记忆、人设、表情包、.env 与登录鉴权。`,
+        okText: '验证并同步远端为本地代码',
+      });
+      if (!ok) return;
+    } else if (alignUpstream) {
       const tbFiles = Array.isArray(updaterSnapshot.last_troubleshoot?.files) ? updaterSnapshot.last_troubleshoot.files : [];
       const filesHint = tbFiles.length ? `冲突文件（${tbFiles.slice(0, 6).join('、')}）将采用远端版本，` : '冲突文件将采用远端版本，';
       const ok = await askConfirm({
@@ -6977,7 +7028,11 @@ async function handleSelfUpdaterAction(action, btnEl) {
       if (!ok) return;
     }
     const payload = { apply_deploy: applyDeploy, expected_sha: target };
-    if (alignUpstream) {
+    if (syncRemoteToLocal) {
+      payload.conflict_strategy = 'prefer_local';
+      payload.sync_remote_to_local = true;
+      payload.push_to_github = true;
+    } else if (alignUpstream) {
       payload.conflict_strategy = 'prefer_upstream';
       payload.prefer_upstream_on_conflict = true;
     } else if (aiMerge) {
@@ -6991,10 +7046,11 @@ async function handleSelfUpdaterAction(action, btnEl) {
     });
     if (res.status) renderSelfUpdaterPanel(res.status);
     showToast(
-      pushToGithub ? '已开始校验、合并并准备推送至 GitHub' :
-        (aiMerge ? '已开始 AI 融合本地与远端改动' :
-          (alignUpstream ? '已开始按远端对齐冲突并验证部署' :
-            (applyDeploy ? '已开始验证和部署' : '已开始验证，运行目录保持不变'))),
+      syncRemoteToLocal ? '已开始按同版本本地优先校验并同步远端仓库' :
+        (pushToGithub ? '已开始校验、合并并准备推送至 GitHub' :
+          (aiMerge ? '已开始 AI 融合本地与远端改动' :
+            (alignUpstream ? '已开始按远端对齐冲突并验证部署' :
+              (applyDeploy ? '已开始验证和部署' : '已开始验证，运行目录保持不变')))),
       'info'
     );
     stopSelfUpdaterPoll();
