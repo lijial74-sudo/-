@@ -239,19 +239,12 @@ LOGIN_PAGE = """<!doctype html>
 __COVER_TAG__
 <div class="bg-scrim" aria-hidden="true"></div>
 <header class="top-pill">
-  <svg viewBox="0 0 88 68" fill="none" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-  <path d="M4 54Q16 44 33 52T84 47V60Q43 69 4 61Z" fill="#97d9ff"/>
-  <path d="M10 45C10 26 28 17 44 21C57 24 60 34 70 30C72 28 73 25 73 22C66 23 60 18 61 11Q69 8 75 15Q78 7 86 7C87 16 83 22 79 23Q80 43 59 54C36 67 10 61 10 45Z" fill="#369df4"/>
-  <path d="M13 50C23 42 33 48 41 50Q49 53 59 50C46 61 23 64 13 50Z" fill="#e3f7ff"/>
-  <path d="M38 40Q51 38 55 47Q43 50 38 40" fill="#1164bf"/>
-  <circle cx="23" cy="37" r="3.4" fill="#102f5b"/><circle cx="24" cy="36" r="1" fill="white"/>
-  <ellipse cx="29" cy="42" rx="4" ry="2.4" fill="#ffa694"/>
-  <path d="M13 42q4 4 8 0" stroke="#113b6a" stroke-width="1.8" stroke-linecap="round"/>
-  <path d="M31 16Q30 8 23 9M36 15Q36 4 44 4" stroke="#49bdf4" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="16" cy="14" r="2.2" stroke="#58bdf9" stroke-width="2"/>
-  <path d="m54 5 1.7 4.3L60 11l-4.3 1.7L54 17l-1.7-4.3L48 11l4.3-1.7Z" fill="#ffba32"/>
-  <path d="M3 58Q16 54 30 59T64 59T85 56" stroke="#137ada" stroke-width="3.2" stroke-linecap="round"/>
-</svg>
+  <svg viewBox="0 0 48 48" fill="none" aria-hidden="true">
+    <path d="M5 25c5-9 16-14 25-10 3 1 6 4 9 3 1-4 3-7 7-8 0 5-1 9-5 12 2 3 2 6 1 9-4-1-6-4-7-6-4 7-14 12-22 9-4-1-7-4-8-9Z" fill="#9af1e8"/>
+    <path d="M7 27c6 3 13 1 17-3-2 5-7 8-13 8m12-5c2 1 6 4 5 9-3-1-6-3-8-6" fill="#318bb1"/>
+    <path d="m15 5 1.4 3.6L20 10l-3.6 1.4L15 15l-1.4-3.6L10 10l3.6-1.4Z" fill="#efce91"/>
+    <circle cx="13" cy="24" r="1.35" fill="#123445"/>
+  </svg>
   <span>大肥鱼 Lite</span>
   <span class="sep">·</span>
   <span class="scene">__SCENE_LABEL__</span>
