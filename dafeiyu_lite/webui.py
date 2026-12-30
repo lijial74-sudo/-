@@ -257,6 +257,10 @@ class WebUIServer:
         app.router.add_get("/api/notebook", self._handle_notebook)
         app.router.add_post("/api/notebook", self._handle_update_notebook)
         app.router.add_post("/api/notebook/extract-memories", self._handle_extract_notebook_memories)
+        app.router.add_post("/api/notebook/diary/generate", self._handle_generate_diary_story)
+        app.router.add_get("/api/private/notebook", self._handle_notebook)
+        app.router.add_post("/api/private/notebook", self._handle_update_notebook)
+        app.router.add_post("/api/private/notebook/diary/generate", self._handle_generate_diary_story)
         app.router.add_get("/api/cognition", self._handle_get_cognition)
         app.router.add_get("/api/cognition/regions", self._handle_get_cognition_regions)
         app.router.add_post("/api/cognition/profile", self._handle_save_cognition_profile)
@@ -1804,7 +1808,12 @@ class WebUIServer:
     async def _handle_notebook(self, request: web.Request) -> web.Response:
         # 不接收外部作用域参数，始终以当前绑定为准。
         try:
-            result = await asyncio.to_thread(self.hub.notebook.snapshot, request.query.get("day", ""))
+            today = self.hub.get_user_now()[0].date().isoformat()
+            result = await asyncio.to_thread(
+                self.hub.notebook.snapshot,
+                request.query.get("day", ""),
+                today=today,
+            )
         except ValueError:
             return web.json_response({"error": "请填写有效的日记日期。"}, status=400)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
@@ -1815,10 +1824,10 @@ class WebUIServer:
         try:
             body = await request.json()
             if not isinstance(body, dict):
-                raise ValueError("请检查手账参数。")
+                raise ValueError("请检查日记参数。")
             message = self.hub.notebook.change(body)
         except (json.JSONDecodeError, UnicodeError):
-            return web.json_response({"error": "手账请求格式不正确。"}, status=400)
+            return web.json_response({"error": "日记请求格式不正确。"}, status=400)
         except ValueError as err:
             return web.json_response({"error": str(err)}, status=400)
         return web.json_response({"ok": True, "message": message}, headers={"Cache-Control": "no-store"})
@@ -1833,12 +1842,38 @@ class WebUIServer:
             revision = str(body.get("revision") or "")
             result = await self.hub.notebook_learner.extract_from_memories_once(self.hub, revision=revision)
         except (json.JSONDecodeError, UnicodeError):
-            return web.json_response({"error": "手账请求格式不正确。"}, status=400)
+            return web.json_response({"error": "日记请求格式不正确。"}, status=400)
         except ValueError as err:
             return web.json_response({"error": str(err)}, status=400)
         except Exception as err:
             logging.getLogger(__name__).warning("一次性记忆提炼失败: %s", type(err).__name__)
             return web.json_response({"error": f"记忆提炼失败（{type(err).__name__}），本次未锁定，可稍后重试。"}, status=503)
+        return web.json_response({"ok": True, **result}, headers={"Cache-Control": "no-store"})
+
+    async def _handle_generate_diary_story(self, request: web.Request) -> web.Response:
+        if request.content_type != "application/json":
+            return web.json_response({"error": "需要 JSON 请求。"}, status=415)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请检查日记参数。")
+            day_key = str(body.get("day") or "").strip()
+            revision = body.get("revision")
+            if revision is not None and not isinstance(revision, str):
+                raise ValueError("日记状态参数无效。")
+            result = await self.hub.diary_story.generate_day_story(
+                self.hub,
+                day_key=day_key,
+                revision=revision,
+                allow_fallback=True,
+            )
+        except (json.JSONDecodeError, UnicodeError):
+            return web.json_response({"error": "日记请求格式不正确。"}, status=400)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=400)
+        except Exception as err:
+            logging.getLogger(__name__).warning("当日日记生成失败: %s", type(err).__name__)
+            return web.json_response({"error": f"当日日记生成失败（{type(err).__name__}），请稍后重试。"}, status=503)
         return web.json_response({"ok": True, **result}, headers={"Cache-Control": "no-store"})
 
     async def _handle_get_cognition(self, _request: web.Request) -> web.Response:

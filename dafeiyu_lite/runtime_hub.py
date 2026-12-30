@@ -77,6 +77,7 @@ from .persona import (
 )
 from .backends.base import ReplyResult
 from .post_review import PostReviewGateway, VALID_REVIEW_MODES
+from .diary_story import DiaryStoryGenerator
 from .notebook_learner import NotebookLearner
 from .private_notebook import PrivateNotebook, Vocabulary, diary_material
 from .qq_health import QQHealth
@@ -155,6 +156,7 @@ class RuntimeHub:
         self.post_reviewer = PostReviewGateway()
         self.notebook = PrivateNotebook(self.store)
         self.notebook_learner = NotebookLearner()
+        self.diary_story = DiaryStoryGenerator()
         self.reminders = Reminders(self.store)
         self.decision_breaker = ApiCircuitBreaker("decision")
         self.embedding_breaker = ApiCircuitBreaker("embedding")

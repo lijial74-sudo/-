@@ -782,7 +782,7 @@ class DafeiyuLiteClient(botpy.Client):
                     reply = self.hub.notebook.reply(command, self.hub.get_user_now()[0].date())
                 except ValueError as err:
                     reply = "日记日期有误，请用“看看昨天的日记”或“看看2026-01-20的日记”。" if command["op"] == "read" else str(err)
-                await self._quick_reply(item, qq_refs, text=reply, private_label="[私聊手账操作]")
+                await self._quick_reply(item, qq_refs, text=reply, private_label="[私聊日记操作]")
                 return
 
         if kind == "nudge" and not self.hub.config.qq_private_play:

@@ -6,7 +6,7 @@
   // 只索引固定入口，不读取表单、对话、凭据或个人记忆。
   const keywords = {
     overview: '状态 网关 运行 首页', models: '引擎 模型 管理', cognition: '认知 陪伴',
-    notebook: '手账', persona: '性格 设定 提示词 markdown 模板 人设',
+    notebook: '日记 当日日记 手账 手帐 每日回忆', persona: '性格 设定 提示词 markdown 模板 人设',
     stickers: '表情包 图片 贴纸', memories: '记忆 历史', integrations: '插件 扩展 拓展',
     guardrails: '安全 合规', sandbox: '对话 测试 聊天', changelog: '版本 更新 日志',
     rsi: '递归 自我改进 沙箱 自修 体检 补丁 账本 code-rsi',
@@ -25,7 +25,7 @@
     ['models', '决策与联网', 'models-subtabs', '联网审核 decision 搜索 质检', 'review'],
     ['models', '向量检索', 'btn-vec-rebuild', 'embedding 索引 向量模型', 'review'],
     ['models', 'API 接入凭据', 'models-subtabs', 'ai studio 密钥 key 接口', 'credentials'],
-    ['notebook', '日记与词典', 'book-notes-tab', '手账 回忆 黑话 小词典 口头禅 称呼 自动学习', 'notes'],
+    ['notebook', '日记与词典', 'book-notes-tab', '当日日记 手账 手帐 回忆 每日回忆 黑话 小词典 口头禅 称呼 自动学习', 'notes'],
     ['notebook', '提醒与关心', 'book-tasks-tab', '待办 任务 问候 取消', 'tasks'],
     ['cognition', '初识日期与会话共享', 'life-bond', '第一次 认识 相识 年龄 生日 纪念 群聊 私聊 记忆互通 隔离'],
     ['cognition', '生活与互动', 'life-interact-bar', '投喂 心情 精力 饱腹感 陪伴 冷却'],

@@ -120,7 +120,7 @@ window.FishReminders = ({node, action}) => {
     } catch (e) {
       if (current !== requestId) return;
       $('task-content').hidden = true;
-      $('task-status').textContent = '提醒未同步，请刷新手账。';
+      $('task-status').textContent = '提醒未同步，请刷新日记。';
       showToast(e.message, 'err');
     }
   }

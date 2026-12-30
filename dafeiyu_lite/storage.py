@@ -450,6 +450,20 @@ class LiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_diary_scope_day ON notebook_diary(scope_key,day,turn_id DESC);
 
+                CREATE TABLE IF NOT EXISTS notebook_diary_stories (
+                    scope_key TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    story TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    source_turn_count INTEGER NOT NULL DEFAULT 0,
+                    source_timeline_count INTEGER NOT NULL DEFAULT 0,
+                    model_used TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT 'llm',
+                    PRIMARY KEY (scope_key, day)
+                );
+                CREATE INDEX IF NOT EXISTS idx_diary_stories_scope_day ON notebook_diary_stories(scope_key, day DESC);
+
                 CREATE TABLE IF NOT EXISTS reminder_options (
                     scope_key TEXT PRIMARY KEY,
                     revision TEXT NOT NULL,
@@ -747,6 +761,23 @@ class LiteStore:
             nb_word_cols = {row["name"] for row in db.execute("PRAGMA table_info(notebook_words)").fetchall()}
             if "source" not in nb_word_cols:
                 db.execute("ALTER TABLE notebook_words ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS notebook_diary_stories (
+                       scope_key TEXT NOT NULL,
+                       day TEXT NOT NULL,
+                       title TEXT NOT NULL,
+                       story TEXT NOT NULL,
+                       updated_at REAL NOT NULL,
+                       source_turn_count INTEGER NOT NULL DEFAULT 0,
+                       source_timeline_count INTEGER NOT NULL DEFAULT 0,
+                       model_used TEXT NOT NULL DEFAULT '',
+                       mode TEXT NOT NULL DEFAULT 'llm',
+                       PRIMARY KEY (scope_key, day)
+                   )"""
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_diary_stories_scope_day ON notebook_diary_stories(scope_key, day DESC)"
+            )
 
     # ---------- 绑定与简单键值状态 ----------
 

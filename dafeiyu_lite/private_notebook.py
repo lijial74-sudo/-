@@ -189,28 +189,140 @@ class PrivateNotebook:
                ORDER BY d.turn_id DESC LIMIT 300""", (scope, day),
         ).fetchall()
 
-    def snapshot(self, selected: str = "") -> dict:
+    @staticmethod
+    def _story_row_to_dict(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        return {
+            "day": str(row["day"]),
+            "title": str(row["title"]),
+            "story": str(row["story"]),
+            "updated_at": float(row["updated_at"] or 0.0),
+            "source_turn_count": int(row["source_turn_count"] or 0),
+            "source_timeline_count": int(row["source_timeline_count"] or 0),
+            "model_used": str(row["model_used"] or ""),
+            "mode": str(row["mode"] or "llm"),
+        }
+
+    def get_diary_story(self, scope: str, day: str) -> dict | None:
+        day_iso = date.fromisoformat(day).isoformat()
+        with closing(self.store._connect()) as db:
+            row = db.execute(
+                """SELECT day, title, story, updated_at, source_turn_count, source_timeline_count, model_used, mode
+                   FROM notebook_diary_stories WHERE scope_key=? AND day=?""",
+                (scope, day_iso),
+            ).fetchone()
+        return self._story_row_to_dict(row)
+
+    def save_diary_story(
+        self,
+        scope: str,
+        day: str,
+        *,
+        title: str,
+        story: str,
+        source_turn_count: int = 0,
+        source_timeline_count: int = 0,
+        model_used: str = "",
+        mode: str = "llm",
+        updated_at: float | None = None,
+    ) -> dict:
+        day_iso = date.fromisoformat(day).isoformat()
+        ts = float(updated_at if updated_at is not None else time.time())
+        clean_mode = "fallback" if mode == "fallback" else "llm"
+        clean_title = str(title or "").strip()[:32]
+        clean_story = str(story or "").strip()[:1200]
+        clean_model = str(model_used or "").strip()[:80]
+        if not clean_title or not clean_story:
+            raise ValueError("日记标题与正文不能为空。")
+        with closing(self.store._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            self._settings(db, scope)
+            db.execute(
+                """INSERT INTO notebook_diary_stories(
+                       scope_key, day, title, story, updated_at,
+                       source_turn_count, source_timeline_count, model_used, mode
+                   ) VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(scope_key, day) DO UPDATE SET
+                       title=excluded.title,
+                       story=excluded.story,
+                       updated_at=excluded.updated_at,
+                       source_turn_count=excluded.source_turn_count,
+                       source_timeline_count=excluded.source_timeline_count,
+                       model_used=excluded.model_used,
+                       mode=excluded.mode""",
+                (
+                    scope,
+                    day_iso,
+                    clean_title,
+                    clean_story,
+                    ts,
+                    max(0, int(source_turn_count)),
+                    max(0, int(source_timeline_count)),
+                    clean_model,
+                    clean_mode,
+                ),
+            )
+            db.execute(
+                "UPDATE notebook_options SET revision=? WHERE scope_key=?",
+                (secrets.token_hex(12), scope),
+            )
+        return {
+            "day": day_iso,
+            "title": clean_title,
+            "story": clean_story,
+            "updated_at": ts,
+            "source_turn_count": max(0, int(source_turn_count)),
+            "source_timeline_count": max(0, int(source_timeline_count)),
+            "model_used": clean_model,
+            "mode": clean_mode,
+        }
+
+    def get_day_entries(self, scope: str, day: str) -> list[dict]:
+        day_iso = date.fromisoformat(day).isoformat()
+        with closing(self.store._connect()) as db:
+            page = _page(day_iso, self._rows(db, scope, day_iso))
+        return list(page["entries"])
+
+    def snapshot(self, selected: str = "", *, today: str = "") -> dict:
         if not bound_scopes()[0]:
             return {"bound": False}
         scope = self._owner()
         if selected:
             selected = date.fromisoformat(selected).isoformat()
+        today_iso = date.fromisoformat(today).isoformat() if today else ""
         with closing(self.store._connect()) as db, db:
             settings = self._settings(db, scope)
             words = self._words(db, scope)
             days = [r[0] for r in db.execute(
-                "SELECT DISTINCT day FROM notebook_diary WHERE scope_key=? ORDER BY day DESC LIMIT 31", (scope,)
+                """SELECT day FROM (
+                       SELECT DISTINCT day FROM notebook_diary WHERE scope_key=?
+                       UNION
+                       SELECT day FROM notebook_diary_stories WHERE scope_key=?
+                   ) ORDER BY day DESC LIMIT 31""",
+                (scope, scope),
             )]
             day = selected or (days[0] if days else "")
-            page = _page(day, self._rows(db, scope, day)) if day else None
+            page = None
+            if day:
+                page = _page(day, self._rows(db, scope, day))
+                story_row = db.execute(
+                    """SELECT day, title, story, updated_at, source_turn_count, source_timeline_count, model_used, mode
+                       FROM notebook_diary_stories WHERE scope_key=? AND day=?""",
+                    (scope, day),
+                ).fetchone()
+                page["story"] = self._story_row_to_dict(story_row)
             suggestions = self._suggestions(db, scope, words) if settings["words_enabled"] else []
-        return {"bound": True, "words": words, "revision": settings["revision"], "days": days,
-                "words_enabled": bool(settings["words_enabled"]), "diary_enabled": True,
-                "auto_learn_enabled": True,
-                "memory_extracted": bool(float(settings["memory_extracted_at"] or 0) > 0),
-                "memory_extracted_at": float(settings["memory_extracted_at"] or 0),
-                "memory_extracted_count": int(settings["memory_extracted_count"] or 0),
-                "page": page, "suggestions": suggestions}
+        payload = {"bound": True, "words": words, "revision": settings["revision"], "days": days,
+                   "words_enabled": bool(settings["words_enabled"]), "diary_enabled": True,
+                   "auto_learn_enabled": True,
+                   "memory_extracted": bool(float(settings["memory_extracted_at"] or 0) > 0),
+                   "memory_extracted_at": float(settings["memory_extracted_at"] or 0),
+                   "memory_extracted_count": int(settings["memory_extracted_count"] or 0),
+                   "page": page, "suggestions": suggestions}
+        if today_iso:
+            payload["today"] = today_iso
+        return payload
 
     @staticmethod
     def _suggestions(db: sqlite3.Connection, scope: str, words: list[dict]) -> list[str]:
@@ -244,7 +356,7 @@ class PrivateNotebook:
                 if type(words) is not bool:
                     raise ValueError("请检查聊天时使用词典的开关。")
                 db.execute("UPDATE notebook_options SET words_enabled=? WHERE scope_key=?", (words, scope))
-                result = "已保存手账设置。"
+                result = "已保存日记设置。"
             elif op == "remove_entry":
                 tid = payload.get("id")
                 if type(tid) is not int or not db.execute(
@@ -272,7 +384,7 @@ class PrivateNotebook:
             elif op in ("save", "forget"):
                 result = self._edit(db, scope, payload)
             else:
-                raise ValueError("不支持这项手账操作。")
+                raise ValueError("不支持这项日记操作。")
             db.execute("UPDATE notebook_options SET revision=? WHERE scope_key=?", (secrets.token_hex(12), scope))
             return result
 
@@ -328,14 +440,23 @@ class PrivateNotebook:
                     return "教我一句吧，比如「以后我说充电就是出去散步」。"
                 items = [f'{KINDS[w["kind"]]} · {w["term"]}' + (f' = {w["meaning"]}' if w["meaning"] else "")
                          for w in words[:3]]
-                return "咱俩的小词典\n" + "\n".join(items) + ("\n其余词条在「私聊手账」里。" if len(words) > 3 else "")
+                return "咱俩的小词典\n" + "\n".join(items) + ("\n其余词条在「私聊日记」里。" if len(words) > 3 else "")
             when = command["when"]
             offsets = {"今天": 0, "昨天": 1, "前天": 2}
             day = today - timedelta(days=offsets[when]) if when in offsets else date.fromisoformat(when)
-            page = _page(day.isoformat(), self._rows(db, scope, day.isoformat()))
+            day_iso = day.isoformat()
+            story_row = db.execute(
+                """SELECT day, title, story, updated_at, source_turn_count, source_timeline_count, model_used, mode
+                   FROM notebook_diary_stories WHERE scope_key=? AND day=?""",
+                (scope, day_iso),
+            ).fetchone()
+            story = self._story_row_to_dict(story_row)
+            page = _page(day_iso, self._rows(db, scope, day_iso))
+        if story:
+            return f'{day_iso} · {story["title"]}\n{story["story"]}'
         if not page["entries"]:
-            return f"{day} 这页还没有能写进日记的片段。"
-        lines = [f'{day} · {page["title"]}']
+            return f"{day_iso} 这页还没有能写进日记的片段。"
+        lines = [f'{day_iso} · {page["title"]}']
         lines.extend(f'{e["time"]} 你说「{e["text"]}」' for e in page["entries"])
         lines.append(page["closing"])
         return "\n".join(lines)

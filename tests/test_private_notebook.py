@@ -332,3 +332,288 @@ class Notebook(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(ran2)
             self.assertEqual(calls[0], 1)
+
+    def test_diary_prompt_priority_filtering_and_zoneinfo(self):
+        from zoneinfo import ZoneInfo
+        from dafeiyu_lite.diary_story import (
+            build_diary_story_prompt,
+            collect_day_interactions,
+            collect_day_timeline,
+        )
+
+        # 使用显式 Asia/Shanghai 时区构造跨 UTC 午夜边界的对话（UTC 2026-06-14 16:30 = 北京 2026-06-15 00:30）
+        tz_sh = ZoneInfo("Asia/Shanghai")
+        ts_0030 = dt.datetime(2026, 6, 15, 0, 30, tzinfo=tz_sh).timestamp()
+        ts_0031 = dt.datetime(2026, 6, 15, 0, 31, tzinfo=tz_sh).timestamp()
+        ts_prev = dt.datetime(2026, 6, 14, 23, 50, tzinfo=tz_sh).timestamp()
+
+        self.teach("以后叫我小岚")
+        with closing(self.store._connect()) as db, db:
+            # 属于 2026-06-14 23:50 北京时间的消息不应混入 2026-06-15
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "user", "sample", "主人", "前一天深夜的闲聊", ts_prev),
+            )
+            # 2026-06-15 00:30 北京时间（UTC 仍是 06-14）必须归入 2026-06-15
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "user", "sample", "主人", "熬夜修完了一个棘手的接口，好有成就感", ts_0030),
+            )
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "assistant", "bot", "大肥鱼", "哇太棒啦，本鱼给你递一碗热大白饭庆祝一下！", ts_0031),
+            )
+            # 各类禁记/受限内容必须被彻底排除
+            for role, sender, content, extra in (
+                ("user", "sample", "这句秘密别写进日记里", {}),
+                ("user", "assistant_follow", "不会命中", {}),
+                ("user", "sample", "验证码是 884422 帮我记一下", {}),
+                ("user", "sample", "看这个链接 https://secret.example.com", {}),
+                ("user", "sample", "附带图片的一句描述", {"image_note": "晚霞照片"}),
+                ("user", "sample", "引用别人消息的一句话", {"reply_to_msg_id": "ref_1"}),
+                ("user", "sample", "标记不召回的私密话", {"exclude_recall": 1}),
+                ("user", "webui_owner", "网页试聊沙箱不进日记", {}),
+                ("user", "sample", "看看今天的日记", {}),
+            ):
+                db.execute(
+                    """INSERT INTO turns(scope_key,role,sender_id,sender_label,reply_to_msg_id,content,image_note,exclude_recall,created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        OWNER, role, sender, "主人",
+                        extra.get("reply_to_msg_id", ""),
+                        content,
+                        extra.get("image_note", ""),
+                        extra.get("exclude_recall", 0),
+                        ts_0031 + 10,
+                    ),
+                )
+            # 紧跟禁记用户发言的机器人回复也不得泄露到日记中
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "assistant", "bot", "大肥鱼", "好呀我记住你的秘密验证码了", ts_0031 + 11),
+            )
+            # 群聊消息绝不能混入私聊日记
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                ("group:other", "user", "sample", "主人", "群里聊的公开八卦", ts_0030),
+            )
+
+        interactions = collect_day_interactions(self.store, OWNER, "2026-06-15", user_tz="Asia/Shanghai")
+        self.assertEqual(interactions["user_turn_count"], 1)
+        rendered_turns = str(interactions["turns"])
+        self.assertIn("棘手的接口", rendered_turns)
+        self.assertIn("热大白饭", rendered_turns)
+        for forbidden in ("前一天深夜", "别写进日记", "884422", "secret.example.com", "晚霞照片",
+                          "引用别人消息", "标记不召回", "网页试聊沙箱", "秘密验证码", "公开八卦"):
+            self.assertNotIn(forbidden, rendered_turns)
+
+        now_utc = dt.datetime(2026, 6, 15, 10, 0, tzinfo=dt.timezone.utc)
+        timeline = collect_day_timeline(self.hub, "2026-06-15", now_utc=now_utc)
+        self.assertGreater(timeline["count"], 0)
+        prompt = build_diary_story_prompt(
+            persona_text=self.hub.get_persona(),
+            day_key="2026-06-15",
+            owner_call="小岚",
+            interactions=interactions,
+            timeline=timeline,
+        )
+        self.assertIn("大肥鱼", prompt)
+        self.assertIn("小岚", prompt)
+        self.assertIn("主线", prompt)
+        self.assertIn("次要背景", prompt)
+        self.assertIn("绝对不能喧宾夺主", prompt)
+        self.assertIn("棘手的接口", prompt)
+        self.assertIn(timeline["slots"][0]["activity"], prompt)
+
+        # 空互动日必须明确禁止虚构主人原话
+        empty_interactions = collect_day_interactions(self.store, OWNER, "2026-06-10", user_tz="Asia/Shanghai")
+        self.assertEqual(empty_interactions["user_turn_count"], 0)
+        empty_prompt = build_diary_story_prompt(
+            persona_text=self.hub.get_persona(),
+            day_key="2026-06-10",
+            owner_call="小岚",
+            interactions=empty_interactions,
+            timeline=timeline,
+        )
+        self.assertIn("严禁编造或虚构", empty_prompt)
+
+    async def test_diary_story_generate_regenerate_fallback_api_and_qq_query(self):
+        from zoneinfo import ZoneInfo
+
+        tz_sh = ZoneInfo("Asia/Shanghai")
+        now_utc = dt.datetime(2026, 6, 15, 12, 0, tzinfo=tz_sh).astimezone(dt.timezone.utc)
+        ts_chat = dt.datetime(2026, 6, 15, 10, 15, tzinfo=tz_sh).timestamp()
+
+        self.teach("以后叫我小岚")
+        self.say("上午终于把那首吉他曲弹顺啦", day="2026-06-15", hour="10:15")
+        with closing(self.store._connect()) as db, db:
+            db.execute("UPDATE turns SET created_at=? WHERE scope_key=?", (ts_chat, OWNER))
+
+        # 尚未生成故事时，QQ 查询回退到原话摘录
+        qq_before = self.book.reply(notebook_command("看看今天的日记"), dt.date(2026, 6, 15))
+        self.assertIn("吉他曲", qq_before)
+        self.assertIn("你说「", qq_before)
+
+        call_no = [0]
+
+        async def fake_complete_text(**kw):
+            call_no[0] += 1
+            self.assertIn("主线", kw["prompt_text"])
+            self.assertIn("次要背景", kw["prompt_text"])
+            if call_no[0] == 1:
+                return (
+                    '{"title": "听小岚弹吉他的一天", '
+                    '"story": "上午一打开私聊，就听见小岚兴冲冲说终于把那首吉他曲弹顺啦，本鱼听得尾巴都跟着打拍子。\\n\\n'
+                    '虽然今天这边也在忙着干饭晃尾巴，但最开心的还是听你分享这个小突破，下次还要听你讲新进展哦。"}',
+                    "gemini-flash-test",
+                    18.0,
+                    {},
+                )
+            if call_no[0] == 2:
+                return (
+                    '{"title": "重写的吉他小故事", '
+                    '"story": "把今天的私聊再翻一遍，小岚练顺吉他曲时的雀跃劲儿还是好有感染力。\\n\\n'
+                    '本鱼把这一刻仔细折进 2026-06-15 的日记里，明天也要继续开开心心的呀。"}',
+                    "gemini-flash-v2",
+                    15.0,
+                    {},
+                )
+            raise TimeoutError("simulated-timeout")
+
+        with patch.object(self.hub.backend, "complete_text", side_effect=fake_complete_text), \
+             patch.object(self.hub, "get_user_now", return_value=(now_utc.astimezone(tz_sh), ts_chat)):
+            async with TestClient(TestServer(WebUIServer(self.hub).app)) as client:
+                snap0 = await (await client.get("/api/notebook?day=2026-06-15")).json()
+                self.assertIsNone(snap0["page"]["story"])
+                self.assertEqual(len(snap0["page"]["entries"]), 1)
+                self.assertEqual(snap0["today"], "2026-06-15")
+
+                # 1) 生成当日日记（LLM 模式）
+                r1 = await client.post(
+                    "/api/notebook/diary/generate",
+                    json={"day": "2026-06-15", "revision": snap0["revision"]},
+                )
+                self.assertEqual(r1.status, 200)
+                self.assertEqual(r1.headers["Cache-Control"], "no-store")
+                body1 = await r1.json()
+                self.assertEqual(body1["mode"], "llm")
+                self.assertEqual(body1["story"]["title"], "听小岚弹吉他的一天")
+                self.assertEqual(body1["story"]["model_used"], "gemini-flash-test")
+                self.assertEqual(body1["story"]["source_turn_count"], 1)
+                self.assertGreater(body1["story"]["source_timeline_count"], 0)
+                self.assertNotIn(OWNER, str(body1))
+
+                # GET 返回同时包含 story 与原始 entries
+                snap1 = await (await client.get("/api/notebook?day=2026-06-15")).json()
+                self.assertEqual(snap1["page"]["story"]["title"], "听小岚弹吉他的一天")
+                self.assertEqual(len(snap1["page"]["entries"]), 1)
+
+                # QQ 私聊查询「看看昨天的日记」/「看看今天的日记」优先呈现当日日记故事
+                qq_today = self.book.reply(notebook_command("看看今天的日记"), dt.date(2026, 6, 15))
+                self.assertIn("听小岚弹吉他的一天", qq_today)
+                self.assertIn("尾巴都跟着打拍子", qq_today)
+                qq_yesterday = self.book.reply(notebook_command("看看昨天的日记"), dt.date(2026, 6, 16))
+                self.assertIn("听小岚弹吉他的一天", qq_yesterday)
+
+                # 2) 重新生成（兼容 /api/private/notebook/diary/generate 路由）
+                r2 = await client.post(
+                    "/api/private/notebook/diary/generate",
+                    json={"day": "2026-06-15", "revision": snap1["revision"]},
+                )
+                self.assertEqual(r2.status, 200)
+                body2 = await r2.json()
+                self.assertEqual(body2["story"]["title"], "重写的吉他小故事")
+                self.assertEqual(body2["story"]["model_used"], "gemini-flash-v2")
+
+                # 过期 revision 被拒绝
+                r_stale = await client.post(
+                    "/api/notebook/diary/generate",
+                    json={"day": "2026-06-15", "revision": snap0["revision"]},
+                )
+                self.assertEqual(r_stale.status, 400)
+
+                # 3) LLM 超时 -> 平滑降级为确定性兜底日记，绝不崩溃，且在空日绝不虚构主人原话
+                snap2 = await (await client.get("/api/notebook?day=2026-06-15")).json()
+                r3 = await client.post(
+                    "/api/notebook/diary/generate",
+                    json={"day": "2026-06-14", "revision": snap2["revision"]},
+                )
+                self.assertEqual(r3.status, 200)
+                body3 = await r3.json()
+                self.assertEqual(body3["mode"], "fallback")
+                self.assertEqual(body3["story"]["source_turn_count"], 0)
+                self.assertIn("小岚", body3["story"]["story"])
+                self.assertNotIn("你说「", body3["story"]["story"])
+                # 新写入的 2026-06-14 故事出现在 days 列表中
+                snap3 = await (await client.get("/api/notebook?day=2026-06-14")).json()
+                self.assertIn("2026-06-14", snap3["days"])
+                self.assertEqual(snap3["page"]["story"]["mode"], "fallback")
+
+                # 4) 现有删除片段能力仍正常可用
+                r_del = await client.post(
+                    "/api/notebook",
+                    json={"op": "remove_entry", "id": snap1["page"]["entries"][0]["id"], "revision": snap3["revision"]},
+                )
+                self.assertEqual(r_del.status, 200)
+
+                # 5) 幂等 schema 迁移不会丢失已保存的故事
+                self.store._init_schema()
+                self.assertIsNotNone(self.book.get_diary_story(OWNER, "2026-06-15"))
+
+    async def test_diary_story_auto_generate_respects_idle_cooldown_and_scope(self):
+        from zoneinfo import ZoneInfo
+
+        tz_sh = ZoneInfo("Asia/Shanghai")
+        t1 = dt.datetime(2026, 6, 15, 11, 0, tzinfo=tz_sh).timestamp()
+        t2 = dt.datetime(2026, 6, 15, 11, 5, tzinfo=tz_sh).timestamp()
+        now_ts = dt.datetime(2026, 6, 15, 13, 0, tzinfo=tz_sh).timestamp()
+
+        with closing(self.store._connect()) as db, db:
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "user", "sample", "主人", "今天中午吃了超好吃的番茄牛腩面", t1),
+            )
+            db.execute(
+                "INSERT INTO turns(scope_key,role,sender_id,sender_label,content,created_at) VALUES(?,?,?,?,?,?)",
+                (OWNER, "user", "sample", "主人", "下午打算去公园晒会儿太阳", t2),
+            )
+
+        calls = [0]
+
+        async def fake_complete_text(**_kw):
+            calls[0] += 1
+            return (
+                '{"title": "牛腩面和下午的阳光", '
+                '"story": "中午听主人眉飞色舞讲吃了超好吃的番茄牛腩面，还打算下午去公园晒太阳，本鱼听得都馋啦。\\n\\n'
+                '这边也正好风和日丽，感觉隔着屏幕一起享受了这顿舒服的午后时光。"}',
+                "fake-auto-model",
+                11.0,
+                {},
+            )
+
+        with patch.object(self.hub.backend, "complete_text", side_effect=fake_complete_text):
+            # 群聊不触发、未达空闲阈值不触发
+            self.assertFalse(await self.hub.diary_story.maybe_auto_generate_scope(
+                self.hub, "group:other", now_ts=now_ts, idle_sec=3600.0,
+            ))
+            self.assertFalse(await self.hub.diary_story.maybe_auto_generate_scope(
+                self.hub, OWNER, now_ts=now_ts, idle_sec=300.0,
+            ))
+            self.assertEqual(calls[0], 0)
+
+            # 满足空闲阈值与互动数 -> 自动生成 1 次
+            ran1 = await self.hub.diary_story.maybe_auto_generate_scope(
+                self.hub, OWNER, now_ts=now_ts, idle_sec=3600.0,
+            )
+            self.assertTrue(ran1)
+            self.assertEqual(calls[0], 1)
+            saved = self.book.get_diary_story(OWNER, "2026-06-15")
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved["title"], "牛腩面和下午的阳光")
+
+            # 冷却期内不再重复生成
+            ran2 = await self.hub.diary_story.maybe_auto_generate_scope(
+                self.hub, OWNER, now_ts=now_ts + 600.0, idle_sec=3600.0,
+            )
+            self.assertFalse(ran2)
+            self.assertEqual(calls[0], 1)

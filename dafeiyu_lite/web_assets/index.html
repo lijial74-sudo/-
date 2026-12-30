@@ -1534,27 +1534,30 @@
         <div class="profile-save" data-panel="address tuning"><button id="btn-cog-save-all" class="btn btn-primary" type="button">保存档案、印象与微调</button></div>
       </section>
 
-      <!-- ==================== 私聊手账 ==================== -->
+      <!-- ==================== 私聊日记 ==================== -->
       <section id="tab-notebook" class="tab-panel">
         <div class="book-toolbar">
-          <div id="book-tabs" class="segmented-tabs" role="tablist" aria-label="私聊手账子模块">
+          <div id="book-tabs" class="segmented-tabs" role="tablist" aria-label="私聊日记子模块">
             <button id="book-notes-tab" type="button" class="seg-tab active" aria-selected="true" aria-controls="book-notes-panel" role="tab">日记与词典</button>
             <button id="book-tasks-tab" type="button" class="seg-tab" aria-selected="false" aria-controls="book-tasks-panel" role="tab" tabindex="-1">提醒与关心</button>
           </div>
-          <button id="book-refresh" class="btn btn-secondary btn-sm" type="button">刷新手账</button>
+          <button id="book-refresh" class="btn btn-secondary btn-sm" type="button">刷新日记</button>
         </div>
         <div id="book-notes-panel" role="tabpanel" aria-labelledby="book-notes-tab">
-          <p id="book-status" class="muted book-status" role="status">正在打开手账…</p>
+          <p id="book-status" class="muted book-status" role="status">正在打开日记…</p>
           <div id="book-content" class="book-grid" hidden>
             <section class="card book-diary">
               <div class="book-row">
-                <h2 class="card-title">每日回忆</h2>
+                <h2 class="card-title">当日日记</h2>
                 <span class="badge">自动收录 · 常开</span>
               </div>
-              <p class="card-desc">只选主人亲口说过的短句，按主人时区整理。图片、引用、转写和禁记内容不收录。</p>
-              <div class="book-row">
+              <p class="card-desc">按主人时区整理，由大肥鱼结合今天与你的私聊互动（主线）与日常背景写成当日日记，并保留原话摘录。图片、引用、转写和禁记内容不收录。</p>
+              <div class="book-row book-diary-controls">
                 <input type="date" id="book-day" class="input tabular" aria-label="日记日期" />
-                <button id="book-latest" class="btn btn-secondary btn-sm" type="button">最新一页</button>
+                <div class="book-diary-actions">
+                  <button id="book-latest" class="btn btn-secondary btn-sm" type="button">最新一页</button>
+                  <button id="book-generate" class="btn btn-primary btn-sm" type="button">写当日日记</button>
+                </div>
               </div>
               <div id="book-days" class="book-chips" aria-label="最近有记录的日期"></div>
               <article class="book-paper">
@@ -1564,9 +1567,14 @@
                   <circle fill="none" stroke="currentColor" cx="15" cy="10" r="4"/>
                 </svg>
                 <h3 id="book-title"></h3>
+                <div id="book-story-wrap" class="book-story" hidden>
+                  <div id="book-story-meta" class="book-story-meta"></div>
+                  <div id="book-story-body" class="book-story-body"></div>
+                </div>
+                <div id="book-quotes-head" class="book-quotes-head" hidden>原话摘录</div>
                 <div id="book-lines"></div>
               </article>
-              <p class="card-desc">试着在 QQ 私聊说「看看昨天的日记」。移除片段只会从手账中拿掉它，原聊天不变。</p>
+              <p class="card-desc">试着在 QQ 私聊说「看看昨天的日记」。移除片段只会从日记中拿掉它，原聊天不变。</p>
             </section>
             <section class="card book-dictionary">
               <div class="book-row">
@@ -2899,11 +2907,11 @@
         <span title="认知与印象">认知</span>
         <span id="nav-cognition-badge" class="nav-count">手账</span>
       </button>
-      <button class="nav-item" data-tab="notebook" type="button" aria-label="私聊手账">
+      <button class="nav-item" data-tab="notebook" type="button" aria-label="私聊日记">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="5" y="3" width="15" height="18" rx="3"/><path d="M3 7h4M3 12h4M3 17h4M11 8h5m-5 4h3"/>
         </svg>
-        <span title="私聊手账">手账</span>
+        <span title="私聊日记">日记</span>
       </button>
       <button class="nav-item" data-tab="persona" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

@@ -84,6 +84,12 @@ class MemoryMaintenance:
             ):
                 return
 
+            stage = "diary_story"
+            if ready(stage) and hasattr(hub, "diary_story") and await hub.diary_story.maybe_auto_generate_scope(
+                hub, sk, now_ts=now, idle_sec=idle,
+            ):
+                return
+
             # 若该作用域当前已无有效热窗（如重启或容量耗尽后），空闲时执行本地预备（以及显式开启时的可选静默预读）
             if last and not warm_valid and hasattr(hub, "context_prewarm"):
                 if not hub.context_prewarm.has_local_prep(sk) or cfg.window_silent_prewarm_enabled:

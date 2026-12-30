@@ -1,4 +1,4 @@
-/* 只在主人打开手账时读取内容，不随总览轮询，也不写入浏览器存储。 */
+/* 只在主人打开日记时读取内容，不随总览轮询，也不写入浏览器存储。 */
 window.FishNotebook = (() => {
   const labels = { term: '黑话', nickname: '称呼', phrase: '口头禅' };
   let snapshot = null;
@@ -47,8 +47,12 @@ window.FishNotebook = (() => {
   function render(data) {
     snapshot = data;
     $('book-content').hidden = !data.bound;
-    $('book-status').textContent = data.bound ? '仅限已绑定的主人私聊' : '请先绑定 QQ 私聊主人，再打开手账。';
+    $('book-status').textContent = data.bound ? '仅限已绑定的主人私聊' : '请先绑定 QQ 私聊主人，再打开日记。';
     $('book-days').replaceChildren();
+    $('book-story-meta').replaceChildren();
+    $('book-story-body').replaceChildren();
+    $('book-story-wrap').hidden = true;
+    $('book-quotes-head').hidden = true;
     $('book-lines').replaceChildren();
     $('book-words').replaceChildren();
     $('book-suggestions').replaceChildren();
@@ -59,7 +63,8 @@ window.FishNotebook = (() => {
       return;
     }
     $('book-words-enabled').checked = data.words_enabled;
-    $('book-day').value = data.page?.day || '';
+    const currentDay = data.page?.day || data.today || '';
+    $('book-day').value = currentDay;
     for (const day of data.days.slice(0, 7)) {
       const btn = action(day.slice(5).replace('-', '/'), () => load(day), 'filter-pill');
       btn.title = day;
@@ -67,8 +72,31 @@ window.FishNotebook = (() => {
       btn.classList.toggle('active', day === data.page?.day);
       $('book-days').append(btn);
     }
-    $('book-title').textContent = data.page?.entries.length ? data.page.title : '留给下一件小事';
-    for (const entry of data.page?.entries || []) {
+    const story = data.page?.story || null;
+    const entries = data.page?.entries || [];
+    const genBtn = $('book-generate');
+    if (genBtn) {
+      genBtn.disabled = !currentDay;
+      genBtn.textContent = story ? '重新写一篇' : '写当日日记';
+      genBtn.className = story ? 'btn btn-secondary btn-sm' : 'btn btn-primary btn-sm';
+    }
+    if (story) {
+      $('book-title').textContent = story.title;
+      $('book-story-wrap').hidden = false;
+      $('book-story-meta').append(
+        node('span', 'tabular muted', story.day),
+        node('span', 'badge book-src-badge', story.mode === 'fallback' ? '离线整理' : '大肥鱼执笔'),
+        node('span', 'muted', story.source_turn_count > 0 ? '主线 · ' + story.source_turn_count + ' 条互动' : '主线 · 等主人消息'),
+      );
+      const cleanStory = typeof window.qqFacePlainText === 'function' ? window.qqFacePlainText(story.story) : story.story;
+      for (const para of cleanStory.split(/\n+/).map(s => s.trim()).filter(Boolean)) {
+        $('book-story-body').append(node('p', '', para));
+      }
+    } else {
+      $('book-title').textContent = entries.length ? data.page.title : '留给下一件小事';
+    }
+    $('book-quotes-head').hidden = !(story && entries.length);
+    for (const entry of entries) {
       const block = node('div', 'book-line', '');
       const row = node('div', 'book-row', '');
       const remove = action('移除', () => confirmDelete('remove_entry', entry.id), 'btn btn-ghost btn-sm');
@@ -78,9 +106,9 @@ window.FishNotebook = (() => {
       block.append(row, node('p', '', '你说「' + cleanText + '」'));
       $('book-lines').append(block);
     }
-    if (data.page?.closing) $('book-lines').append(node('p', 'muted', data.page.closing));
-    if (!data.page?.entries.length) {
-      $('book-lines').append(node('p', 'muted', '这页还是空白。和大肥鱼聊聊刚刚发生的事吧。'));
+    if (!story && data.page?.closing) $('book-lines').append(node('p', 'muted', data.page.closing));
+    if (!story && !entries.length) {
+      $('book-lines').append(node('p', 'muted', '这页还是空白。和大肥鱼聊聊刚刚发生的事，或点「写当日日记」记下这一天吧。'));
     }
 
     $('book-count').textContent = data.words.length + ' / 100';
@@ -136,7 +164,7 @@ window.FishNotebook = (() => {
     } catch (e) {
       if (id !== requestId) return;
       $('book-content').hidden = true;
-      $('book-status').textContent = '手账未同步，请刷新。';
+      $('book-status').textContent = '日记未同步，请刷新。';
       showToast(e.message, 'err');
     }
   }
@@ -161,6 +189,32 @@ window.FishNotebook = (() => {
       showToast(e.message, 'err');
     } finally {
       await load();
+      pending = false;
+      $('book-content').inert = false;
+    }
+  }
+
+  async function generateStory() {
+    if (pending || !snapshot?.bound) return;
+    const targetDay = $('book-day').value || snapshot.page?.day || snapshot.today || '';
+    if (!targetDay) return;
+    const version = snapshot.revision;
+    pending = true;
+    ++requestId;
+    const btn = $('book-generate');
+    btn.disabled = true;
+    btn.textContent = '正在写日记…';
+    $('book-content').inert = true;
+    try {
+      const response = await api('/api/notebook/diary/generate', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({day: targetDay, revision: version}),
+      });
+      showToast(response.message, 'ok');
+    } catch (e) {
+      showToast(e.message, 'err');
+    } finally {
+      await load(targetDay);
       pending = false;
       $('book-content').inert = false;
     }
@@ -238,6 +292,7 @@ window.FishNotebook = (() => {
     }
     $('book-refresh').addEventListener('click', loadCurrent);
     $('book-latest').addEventListener('click', () => load(''));
+    $('book-generate').addEventListener('click', generateStory);
     $('book-day').addEventListener('change', () => load());
     $('book-kind').addEventListener('change', updateForm);
     $('book-words-enabled').addEventListener('change', () => change({

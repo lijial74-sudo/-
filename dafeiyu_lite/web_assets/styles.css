@@ -9606,13 +9606,25 @@ html[data-theme="dark"] #quick-nav {
 .book-grid > .card { display:flex; flex-direction:column; gap:16px; margin:0; }
 .book-grid :is(p,h2,h3) { margin:0; overflow-wrap:anywhere; }
 .book-grid .card-desc { line-height:1.7; }
-#book-day { flex:1; min-width:140px; max-width:230px; }
+#book-day { flex:1 1 148px; min-width:136px; max-width:220px; }
+.book-diary-controls { gap:8px; }
+.book-diary-actions { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .book-paper {
   background:linear-gradient(135deg, var(--accent-soft),var(--surface-soft) 74%);
   border-radius:20px; padding:22px; min-height:190px; line-height:1.75;
 }
 .book-paper svg { float:right; color:var(--accent); }
 .book-paper h3 { font-size:19px; line-height:1.4; padding:10px 0; }
+.book-story { clear:both; padding:4px 0 10px; }
+.book-story-meta {
+  display:flex; align-items:center; flex-wrap:wrap; gap:8px;
+  margin-bottom:12px; font-size:12.5px;
+}
+.book-story-body { display:flex; flex-direction:column; gap:10px; font-size:15px; line-height:1.85; }
+.book-quotes-head {
+  clear:both; margin:12px 0 6px; padding-top:12px; border-top:var(--rule);
+  font-size:12.5px; font-weight:600; color:var(--muted); letter-spacing:.03em;
+}
 #book-lines { clear:both; }
 .book-line { border-top:var(--rule); padding:12px 0; }
 .book-line time { color:var(--accent); font-weight:600; font-size:13px; }

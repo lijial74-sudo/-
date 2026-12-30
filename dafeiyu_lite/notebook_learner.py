@@ -154,7 +154,7 @@ class NotebookLearner:
         async with self._extract_lock:
             state = await asyncio.to_thread(hub.notebook.get_learning_state, scope)
             if revision != state["revision"]:
-                raise ValueError("手账状态已变化，请刷新后再操作。")
+                raise ValueError("日记状态已变化，请刷新后再操作。")
             if state["memory_extracted_at"] > 0:
                 raise ValueError("历史记忆提炼已完成，仅支持提炼一次。")
 

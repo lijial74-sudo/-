@@ -1,4 +1,4 @@
-"""离线私聊手账端到端检查。用临时 SQLite 和回环 HTTP，浏览器禁止访问外网。"""
+"""离线私聊日记端到端检查。用临时 SQLite 和回环 HTTP，浏览器禁止访问外网。"""
 import os
 from pathlib import Path
 import sys
@@ -56,7 +56,14 @@ async def exercise(browser, server, hub, output=None):
     await page.route("**/*", local_only)
     await page.goto(base + "#notebook")
     await page.wait_for_selector("#book-title")
+    assert await page.locator('.nav-item[data-tab="notebook"]').inner_text() == "日记"
+    assert "当日日记" in await page.locator(".book-diary .card-title").inner_text()
     assert "想和你" in await page.inner_text("#book-title")
+    await page.click("#book-generate")
+    await page.wait_for_selector("#book-story-wrap:not([hidden])")
+    assert await page.locator("#book-story-body p").count() >= 1
+    assert await page.inner_text("#book-generate") == "重新写一篇"
+    assert await page.is_visible("#book-quotes-head")
     await page.fill("#book-term", "充电")
     await page.fill("#book-meaning", "去公园散步")
     await page.click("#book-submit")
