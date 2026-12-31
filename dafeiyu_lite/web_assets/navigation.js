@@ -57,6 +57,13 @@
       search: [name, id, pluginNotes[id]].join(' ').toLowerCase(),
     });
   }
+  shortcuts.push({
+    tab: 'overview',
+    title: '2027 新年彩蛋 · 大肥鱼大闹后台',
+    badge: '互动彩蛋',
+    action: () => window.NewYear2027?.play?.(),
+    search: '2027 新年彩蛋 大肥鱼大闹后台 新年 2027 彩蛋 大闹后台 烟花 过年 重播'.toLowerCase(),
+  });
   let index = 0;
   let matches = [];
 
@@ -88,9 +95,9 @@
       const icon = document.querySelector(`.nav-item[data-tab="${entry.tab}"] svg`);
       if (icon) row.append(icon.cloneNode(true));
       row.append(entry.title);
-      if (entry.target || entry.tab === state.activeTab) {
+      if (entry.badge || entry.target || entry.tab === state.activeTab) {
         const tag = document.createElement('small');
-        tag.textContent = entry.target ? COVER_COPY[entry.tab][0] : '当前页面';
+        tag.textContent = entry.badge || (entry.target ? COVER_COPY[entry.tab][0] : '当前页面');
         row.append(tag);
       }
       results.append(row);
@@ -103,6 +110,11 @@
   function jump(row) {
     const entry = row && matches[Number(row.dataset.jump)];
     if (!entry) return;
+    if (typeof entry.action === 'function') {
+      dialog.close();
+      entry.action();
+      return;
+    }
     const {tab, subtab, target, plugin} = entry;
     dialog.close();
     if (state.activeTab !== tab) switchTab(tab, {subtab});

@@ -76,6 +76,138 @@ const ASSET_VER_QUERY = (() => {
   return href.includes('?') ? '?' + href.split('?')[1] : '';
 })();
 
+/* ==================== 2027 新年彩蛋按需懒加载入口（闲置零资源开销） ==================== */
+window.NewYear2027 = (() => {
+  const SEEN_STORAGE_KEY = 'dfy_new_year_2027_seen';
+  let impl = null;
+  let loadPromise = null;
+  let inviteAttempted = false;
+  let launching = false;
+
+  function hasSeenLocally() {
+    try {
+      return window.localStorage?.getItem(SEEN_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function markSeenLocally() {
+    try {
+      window.localStorage?.setItem(SEEN_STORAGE_KEY, '1');
+    } catch {
+      // Ignore storage access errors in restricted browsing modes.
+    }
+  }
+
+  function loadStylesheet(href) {
+    return new Promise((resolve, reject) => {
+      const existing = document.getElementById('new-year-style');
+      if (existing) {
+        if (existing.sheet) { resolve(); return; }
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('new_year.css load failed')), { once: true });
+        return;
+      }
+      const link = document.createElement('link');
+      link.id = 'new-year-style';
+      link.rel = 'stylesheet';
+      link.href = href;
+      link.addEventListener('load', () => resolve(), { once: true });
+      link.addEventListener('error', () => {
+        link.remove();
+        reject(new Error('new_year.css load failed'));
+      }, { once: true });
+      document.head.append(link);
+    });
+  }
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      if (impl) { resolve(); return; }
+      const existing = document.getElementById('new-year-script');
+      if (existing) {
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('new_year.js load failed')), { once: true });
+        return;
+      }
+      const script = document.createElement('script');
+      script.id = 'new-year-script';
+      script.src = src;
+      script.addEventListener('load', () => resolve(), { once: true });
+      script.addEventListener('error', () => {
+        script.remove();
+        reject(new Error('new_year.js load failed'));
+      }, { once: true });
+      document.body.append(script);
+    });
+  }
+
+  function ensureLoaded() {
+    if (impl) return Promise.resolve(impl);
+    if (!loadPromise) {
+      const cssHref = `/assets/new_year.css${ASSET_VER_QUERY}`;
+      const jsSrc = `/assets/new_year.js${ASSET_VER_QUERY}`;
+      loadPromise = Promise.all([loadStylesheet(cssHref), loadScript(jsSrc)])
+        .then(() => {
+          if (!impl) throw new Error('NewYear2027 runtime did not register');
+          return impl;
+        })
+        .catch((err) => {
+          document.getElementById('new-year-style')?.remove();
+          document.getElementById('new-year-script')?.remove();
+          loadPromise = null;
+          throw err;
+        });
+    }
+    return loadPromise;
+  }
+
+  async function invite() {
+    if (inviteAttempted || launching || impl?.isRunning?.() || document.hidden) return;
+    if (hasSeenLocally()) {
+      inviteAttempted = true;
+      if (state.status) state.status.new_year_2027 = false;
+      return;
+    }
+    inviteAttempted = true;
+    try {
+      const result = await api('/api/new-year/claim', {
+        method: 'POST',
+        headers: { 'X-New-Year': '2027' },
+      });
+      if (state.status) state.status.new_year_2027 = false;
+      if (!result.claimed || launching || impl?.isRunning?.()) return;
+      markSeenLocally();
+      const mod = await ensureLoaded();
+      mod.showInvite();
+    } catch {
+      inviteAttempted = false;
+    }
+  }
+
+  async function play() {
+    if (launching || impl?.isRunning?.()) return;
+    launching = true;
+    try {
+      const mod = await ensureLoaded();
+      mod.play();
+    } catch {
+      showToast('新年彩蛋资源加载失败，请稍后重试', 'err');
+    } finally {
+      launching = false;
+    }
+  }
+
+  return {
+    ensureLoaded,
+    invite,
+    play,
+    isRunning: () => Boolean(launching || impl?.isRunning?.()),
+    _register(runtime) { impl = runtime; },
+  };
+})();
+
 const BRAND_ICON_SRC = {
   claude: `/assets/icon_claude.png${ASSET_VER_QUERY}`,
   gpt: `/assets/icon_openai.png${ASSET_VER_QUERY}`,
@@ -1790,6 +1922,7 @@ async function refreshAll({ silent = false } = {}) {
     renderSandboxSelectors(s);
     if (state.activeTab === 'memories' && oldScope !== state.selectedScope) loadScopeData();
     renderModelsSummary();
+    if (s.new_year_2027 && !document.hidden) window.NewYear2027.invite();
 
     if (!silent) showToast('控制台状态已同步', 'ok');
   } catch (e) {
@@ -5394,6 +5527,60 @@ function bindEvents() {
   $('btn-cred-test-vertex')?.addEventListener('click', () => testGeminiCredentials('vertex_ai'));
   $('btn-cred-clear-vertex')?.addEventListener('click', () => clearGeminiCredentials('vertex_ai'));
   $('btn-changelog-refresh')?.addEventListener('click', () => loadChangelog(true));
+  $('replay-new-year')?.addEventListener('click', () => window.NewYear2027.play());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.status?.new_year_2027) window.NewYear2027.invite();
+  });
+  // 3 秒内连续轻点大肥鱼（桌宠 / 鱼缸 / 顶栏小鲸鱼标志）5 次唤醒 2027 新年彩蛋（拖拽位移 > 8px 不计入）
+  (() => {
+    const PET_TAP_SEL = '#pet-actor, #hero-stool-anchor, #cognition-stool-anchor, #dock-stool-anchor, .hero-mascot, .topbar .logotype';
+    let taps = [];
+    let activeTap = null;
+
+    document.addEventListener('pointerdown', (e) => {
+      if (window.NewYear2027.isRunning()) {
+        activeTap = null;
+        taps = [];
+        return;
+      }
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const hit = e.target?.closest?.(PET_TAP_SEL);
+      if (!hit) {
+        activeTap = null;
+        return;
+      }
+      activeTap = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+      };
+    }, { capture: true });
+
+    const cancelTap = (e) => {
+      if (activeTap && e.pointerId === activeTap.pointerId) activeTap = null;
+    };
+    window.addEventListener('pointercancel', cancelTap);
+
+    window.addEventListener('pointerup', (e) => {
+      if (!activeTap || e.pointerId !== activeTap.pointerId) return;
+      const dist = Math.hypot(e.clientX - activeTap.x, e.clientY - activeTap.y);
+      activeTap = null;
+      if (dist > 8 || window.NewYear2027.isRunning()) return;
+      const now = Date.now();
+      taps = taps.filter((ts) => now - ts <= 3000);
+      taps.push(now);
+      if (taps.length === 3 || taps.length === 4) {
+        showToast(`大肥鱼好像在憋什么惊喜…（再点 ${5 - taps.length} 次）`, 'info');
+      } else if (taps.length >= 5) {
+        taps = [];
+        window.NewYear2027.play();
+      }
+    });
+
+    document.querySelector('.topbar .logotype')?.addEventListener('click', (e) => {
+      if (taps.length >= 2 || window.NewYear2027.isRunning()) e.preventDefault();
+    });
+  })();
   $('btn-int-refresh')?.addEventListener('click', () => loadIntegrations());
   $('btn-watch-refresh')?.addEventListener('click', () => loadWatchTasks(true));
   $('btn-watch-mark-read')?.addEventListener('click', () => markAllWatchEventsRead());
